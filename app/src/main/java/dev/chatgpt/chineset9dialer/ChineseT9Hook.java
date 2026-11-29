@@ -6,8 +6,10 @@ import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -27,6 +29,26 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     private static final String PREFIX_CLASS =
             "com.android.dialer.smartdial.util.SmartDialPrefix";
     private static final Set<Method> HOOKED_METHODS = new HashSet<>();
+    private static volatile Method ORIGINAL_GENERATE_NAME_PREFIXES;
+    private static final ThreadLocal<Deque<SearchContext>> SEARCH_CONTEXTS = new ThreadLocal<>();
+
+    private static final class SearchContext {
+        final String query;
+        final long threadId;
+        SearchContext(String query, long threadId) {
+            this.query = query;
+            this.threadId = threadId;
+        }
+    }
+
+    private static final class PinyinT9Match {
+        final String variant;
+        final String prefix;
+        PinyinT9Match(String variant, String prefix) {
+            this.variant = variant;
+            this.prefix = prefix;
+        }
+    }
 
     private static void diag(String message) {
         XposedBridge.log("[ChineseT9] " + message);
@@ -42,6 +64,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             Method original = prefixClass.getDeclaredMethod(
                     "generateNamePrefixes", Context.class, String.class);
             original.setAccessible(true);
+            ORIGINAL_GENERATE_NAME_PREFIXES = original;
 
             XposedBridge.hookMethod(original, new XC_MethodHook() {
                 @Override
@@ -127,6 +150,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                     boolean hooked = hookOnce(method, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
+                            SearchContext context = pushSearchContext(param.args);
                             try {
                                 Object[] args = param.args;
                                 String query = args != null && args.length > 0
@@ -138,7 +162,8 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                                 searchDiag("GET_LOOSE_MATCHES",
                                         "BEFORE signature=" + method.toGenericString() +
                                                 ", parameterCount=" + method.getParameterTypes().length +
-                                                ", query=[" + query + "], matcherType=" + matcherType);
+                                                ", query=[" + query + "], threadId=" + context.threadId +
+                                                ", matcherType=" + matcherType);
                                 if (matcher != null) installMatcherHook(matcher.getClass());
                             } catch (Throwable t) {
                                 searchError("GET_LOOSE_MATCHES",
@@ -173,6 +198,8 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                                 }
                             } catch (Throwable t) {
                                 searchError("RESULTS", "Error reading getLooseMatches result", t);
+                            } finally {
+                                popSearchContext();
                             }
                         }
                     });
@@ -192,6 +219,51 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             searchError("GET_LOOSE_MATCHES", "Unable to load " +
                     DATABASE_HELPER_CLASS + " with Dialer ClassLoader", t);
         }
+    }
+
+    private static SearchContext pushSearchContext(Object[] args) {
+        String query = args != null && args.length > 0 && args[0] instanceof String
+                ? (String) args[0] : null;
+        long threadId = Thread.currentThread().getId();
+        Deque<SearchContext> stack = SEARCH_CONTEXTS.get();
+        if (stack == null) {
+            stack = new ArrayDeque<>();
+            SEARCH_CONTEXTS.set(stack);
+        }
+        SearchContext context = new SearchContext(query, threadId);
+        stack.push(context);
+        return context;
+    }
+
+    private static SearchContext currentSearchContext() {
+        Deque<SearchContext> stack = SEARCH_CONTEXTS.get();
+        return stack == null ? null : stack.peek();
+    }
+
+    private static void popSearchContext() {
+        Deque<SearchContext> stack = SEARCH_CONTEXTS.get();
+        if (stack == null) return;
+        if (!stack.isEmpty()) stack.pop();
+        if (stack.isEmpty()) SEARCH_CONTEXTS.remove();
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static PinyinT9Match matchesPinyinT9(
+            Context context, String name, String query) throws Throwable {
+        Method original = ORIGINAL_GENERATE_NAME_PREFIXES;
+        if (original == null) return null;
+        for (String variant : makePinyinVariants(name)) {
+            if (variant.isEmpty()) continue;
+            Object generated = XposedBridge.invokeOriginalMethod(
+                    original, null, new Object[]{context, variant});
+            if (!(generated instanceof ArrayList)) continue;
+            for (Object item : (ArrayList) generated) {
+                if (item instanceof String && ((String) item).startsWith(query)) {
+                    return new PinyinT9Match(variant, (String) item);
+                }
+            }
+        }
+        return null;
     }
 
     private static void installMatcherHook(Class<?> matcherClass) {
@@ -253,6 +325,49 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                                             "], returned=" + String.valueOf(result) +
                                             ", signature=" + method.toGenericString() +
                                             ", matcherType=" + actualType);
+                                    SearchContext observedContext = currentSearchContext();
+                                    String customStatus = Boolean.TRUE.equals(result)
+                                            ? "skipped-native-true" : "not-applicable";
+                                    String customHit = "";
+                                    if (parameterTypes.length == 2 &&
+                                            Context.class.isAssignableFrom(parameterTypes[0]) &&
+                                            param.getThrowable() == null &&
+                                            Boolean.FALSE.equals(result) &&
+                                            param.args != null && param.args.length > 1 &&
+                                            param.args[0] instanceof Context && containsHan(name)) {
+                                        SearchContext context = currentSearchContext();
+                                        long threadId = Thread.currentThread().getId();
+                                        boolean validContext = context != null &&
+                                                context.threadId == threadId;
+                                        boolean validQuery = validContext && context.query != null &&
+                                                context.query.matches("[2-9]+");
+                                        if (validQuery) {
+                                            try {
+                                                PinyinT9Match match = matchesPinyinT9(
+                                                        (Context) param.args[0], name, context.query);
+                                                if (match != null) {
+                                                    customStatus = "matched";
+                                                    customHit = ", variant=[" + match.variant +
+                                                            "], prefix=[" + match.prefix + "]";
+                                                } else {
+                                                    customStatus = "no-match";
+                                                }
+                                            } catch (Throwable t) {
+                                                customStatus = "error-native-preserved";
+                                                searchError("MATCHER",
+                                                        "Custom pinyin T9 match failed; native result preserved", t);
+                                            }
+                                            if ("matched".equals(customStatus)) param.setResult(true);
+                                        } else {
+                                            customStatus = "skipped-invalid-context-or-query";
+                                        }
+                                    }
+                                    searchDiag("MATCHER", "name=[" + name +
+                                            "], threadId=" + Thread.currentThread().getId() +
+                                            ", query=" + (observedContext == null ? "<no-context>" :
+                                            "[" + observedContext.query + "]") +
+                                            ", native=" + String.valueOf(result) +
+                                            ", custom=" + customStatus + customHit);
                                 } catch (Throwable t) {
                                     searchError("MATCHER", "Error in matches after hook", t);
                                 }
