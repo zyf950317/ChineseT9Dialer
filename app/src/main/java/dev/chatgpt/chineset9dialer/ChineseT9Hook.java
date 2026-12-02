@@ -24,6 +24,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class ChineseT9Hook implements IXposedHookLoadPackage {
     private static final String TAG = "ChineseT9";
     private static final String TARGET = "com.android.dialer";
+    private static final String GOOGLE_TARGET = "com.google.android.dialer";
     private static final String DATABASE_HELPER_CLASS =
             "com.android.dialer.database.DialerDatabaseHelper";
     private static final String PREFIX_CLASS =
@@ -57,8 +58,16 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (!TARGET.equals(lpparam.packageName)) return;
+        if (TARGET.equals(lpparam.packageName)) {
+            installAospHooks(lpparam);
+            return;
+        }
+        if (GOOGLE_TARGET.equals(lpparam.packageName)) {
+            GoogleDialerHook.install(lpparam.classLoader);
+        }
+    }
 
+    private static void installAospHooks(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             Class<?> prefixClass = XposedHelpers.findClass(PREFIX_CLASS, lpparam.classLoader);
             Method original = prefixClass.getDeclaredMethod(
