@@ -201,10 +201,19 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                         Context context = (Context) param.args[2];
                         if (!containsHan(name) || !isValidHighlightQuery(query)) return;
 
-                        CharSequence original = param.getResult();
-                        if (original == null || !name.contentEquals(original)) {
+                        Object nativeResult = param.getResult();
+                        if (!(nativeResult instanceof CharSequence)) {
+                            highlightDiagOnce(highlightLogKey(query, name, "native-result-type"),
+                                    "skip: native result is not CharSequence; query=[" +
+                                            query + "], name=[" + name + "], resultType=" +
+                                            (nativeResult == null ? "null" :
+                                                    nativeResult.getClass().getName()));
+                            return;
+                        }
+                        CharSequence original = (CharSequence) nativeResult;
+                        if (!name.contentEquals(original)) {
                             highlightDiagOnce(highlightLogKey(query, name, "native-result"),
-                                    "skip: native result is null or text differs; query=[" +
+                                    "skip: native result text differs; query=[" +
                                             query + "], name=[" + name + "]");
                             return;
                         }
