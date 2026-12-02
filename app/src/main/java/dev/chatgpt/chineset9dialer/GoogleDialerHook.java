@@ -5,111 +5,342 @@ import android.util.Log;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
-/** Independent, read-only diagnostics for Google Dialer's obfuscated name method. */
+/** Google Dialer hooks kept independent from the AOSP Dialer branch. */
 public final class GoogleDialerHook {
     private static final String TAG = "ChineseT9-Google";
-    private static final String TARGET_CLASS = "aeqm";
-    private static final String TARGET_METHOD = "j";
-    private static final AtomicLong CALL_COUNT = new AtomicLong();
-    private static final Set<Method> HOOKED_METHODS = new HashSet<>();
+    private static final String INDEX_CLASS = "aeqm";
+    private static final String MATCHER_CLASS = "tkx";
+    private static final int MAX_T9_VARIANTS = 64;
+    private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
+    private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
+    private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
 
     private GoogleDialerHook() { }
 
     public static void install(ClassLoader classLoader) {
         logI("Google Dialer branch loaded");
         if (classLoader == null) {
-            logError("Google Dialer ClassLoader is null", new IllegalStateException(
-                    "Cannot resolve " + TARGET_CLASS + " without the app ClassLoader"));
+            logError("Cannot install Google Dialer hooks: app ClassLoader is null",
+                    new IllegalStateException("Google Dialer ClassLoader is required"));
             return;
         }
+        installNameIndexHook(classLoader);
+        installNameMatcherHook(classLoader);
+    }
 
-        final Class<?> targetClass;
+    private static void installNameIndexHook(ClassLoader classLoader) {
         try {
-            targetClass = Class.forName(TARGET_CLASS, false, classLoader);
-            logI("Target class found: " + targetClass.getName());
-        } catch (Throwable t) {
-            logError("Target class lookup failed: " + TARGET_CLASS, t);
-            return;
-        }
-
-        final Method targetMethod;
-        try {
-            targetMethod = targetClass.getDeclaredMethod(
-                    TARGET_METHOD, Context.class, String.class);
+            Class<?> targetClass = Class.forName(INDEX_CLASS, false, classLoader);
+            logI("[INDEX] target class found: " + targetClass.getName());
+            Method targetMethod = targetClass.getDeclaredMethod(
+                    "j", Context.class, String.class);
             if (targetMethod.getReturnType() != String.class) {
-                throw new NoSuchMethodException("Unexpected return type for " +
-                        targetMethod.toGenericString() + "; expected java.lang.String");
+                throw new NoSuchMethodException("Unexpected return type: " +
+                        targetMethod.toGenericString());
             }
             targetMethod.setAccessible(true);
-            logI("Target method found: " + targetMethod.toGenericString());
-        } catch (Throwable t) {
-            logError("Target method lookup/signature check failed: " +
-                    TARGET_CLASS + "." + TARGET_METHOD + "(Context, String): String", t);
-            return;
-        }
-
-        synchronized (HOOKED_METHODS) {
-            if (HOOKED_METHODS.contains(targetMethod)) {
-                logI("Hook already installed: " + targetMethod.toGenericString());
-                return;
-            }
-            try {
-                XposedBridge.hookMethod(targetMethod, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        long callNumber = CALL_COUNT.incrementAndGet();
-                        try {
-                            if (param.args == null || param.args.length < 2 ||
-                                    !(param.args[1] instanceof String)) {
-                                logI("Invocation #" + callNumber +
-                                        " has no String argument at index 1");
-                                return;
-                            }
-
-                            Throwable originalFailure = param.getThrowable();
-                            if (originalFailure != null) {
-                                logError("Target method threw during invocation #" +
-                                        callNumber, originalFailure);
-                                return;
-                            }
-
-                            String input = (String) param.args[1];
-                            boolean containsHan = containsHan(input);
-                            if (!containsHan) return;
-
-                            Object rawResult = param.getResult();
-                            String result = rawResult instanceof String
-                                    ? (String) rawResult : null;
-                            int resultLength = result == null ? -1 : result.length();
-                            logI("NAME_INDEX_CALL #" + callNumber +
-                                    ", inputLength=" + input.length() +
-                                    ", containsHan=true" +
-                                    ", isStatic=" + Modifier.isStatic(targetMethod.getModifiers()) +
-                                    ", originalReturnLength=" + resultLength +
-                                    ", originalReturn=[" + String.valueOf(result) + "]");
-                        } catch (Throwable t) {
-                            logError("Error in afterHookedMethod for invocation #" +
-                                    callNumber, t);
+            boolean installed = hookOnce(targetMethod, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    long callNumber = INDEX_CALL_COUNT.incrementAndGet();
+                    try {
+                        Throwable failure = param.getThrowable();
+                        if (failure != null) {
+                            logError("[INDEX] original method threw; result preserved, call=" +
+                                    callNumber, failure);
+                            return;
                         }
+                        if (param.args == null || param.args.length < 2 ||
+                                !(param.args[1] instanceof String)) {
+                            logI("[INDEX] skipped malformed arguments, call=" + callNumber);
+                            return;
+                        }
+
+                        String name = (String) param.args[1];
+                        Object originalObject = param.getResult();
+                        if (!(originalObject instanceof String)) {
+                            logI("[INDEX] skipped non-String original result, call=" +
+                                    callNumber + ", nameLength=" + name.length() +
+                                    ", resultType=" + typeName(originalObject));
+                            return;
+                        }
+                        if (!containsHan(name)) {
+                            logI("[INDEX] skipped non-Han name, call=" + callNumber +
+                                    ", nameLength=" + name.length());
+                            return;
+                        }
+
+                        String originalIndex = (String) originalObject;
+                        Set<String> digitsVariants = makeT9Variants(name);
+                        if (digitsVariants.isEmpty()) {
+                            logI("[INDEX] skipped: no valid pinyin T9 variants, call=" +
+                                    callNumber + ", nameLength=" + name.length());
+                            return;
+                        }
+
+                        List<String> additions = new ArrayList<>();
+                        for (String digits : digitsVariants) {
+                            String segment = encodeDollarSeparated(digits);
+                            if (!originalIndex.contains(segment) && !additions.contains(segment)) {
+                                additions.add(segment);
+                            }
+                        }
+                        if (additions.isEmpty()) {
+                            logI("[INDEX] skipped duplicate extension, call=" + callNumber +
+                                    ", nameLength=" + name.length() +
+                                    ", originalIndex=[" + originalIndex + "]");
+                            return;
+                        }
+
+                        String extension = join(additions, "|");
+                        String result = originalIndex.isEmpty()
+                                ? extension : originalIndex + "|" + extension;
+                        logI("[INDEX] call=" + callNumber + ", nameLength=" + name.length() +
+                                ", originalIndex=[" + originalIndex +
+                                "], appendedPinyinIndex=[" + extension +
+                                "], resultLength=" + result.length());
+                        param.setResult(result);
+                    } catch (Throwable t) {
+                        logError("[INDEX] extension failed; original result preserved, call=" +
+                                callNumber, t);
                     }
-                });
-                HOOKED_METHODS.add(targetMethod);
-                logI("Hook installed: " + targetMethod.toGenericString() +
-                        ", isStatic=" + Modifier.isStatic(targetMethod.getModifiers()));
-            } catch (Throwable t) {
-                logError("Hook installation failed: " + targetMethod.toGenericString(), t);
-            }
+                }
+            });
+            logI("[INDEX] " + (installed ? "hook installed: " : "hook already installed: ") +
+                    targetMethod.toGenericString());
+        } catch (Throwable t) {
+            logError("[INDEX] hook installation failed for " + INDEX_CLASS +
+                    ".j(Context, String): String", t);
         }
     }
 
+    private static void installNameMatcherHook(ClassLoader classLoader) {
+        try {
+            Class<?> targetClass = Class.forName(MATCHER_CLASS, false, classLoader);
+            logI("[MATCHER] target class found: " + targetClass.getName());
+            Method targetMethod = targetClass.getDeclaredMethod(
+                    "f", String.class, String.class, Context.class);
+            if (targetMethod.getReturnType() != boolean.class ||
+                    !Modifier.isStatic(targetMethod.getModifiers())) {
+                throw new NoSuchMethodException("Expected public static boolean f(" +
+                        "String, String, Context): " + targetMethod.toGenericString());
+            }
+            targetMethod.setAccessible(true);
+            boolean installed = hookOnce(targetMethod, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    long callNumber = MATCH_CALL_COUNT.incrementAndGet();
+                    try {
+                        Throwable failure = param.getThrowable();
+                        if (failure != null) {
+                            logError("[MATCHER] original method threw; native result preserved, call=" +
+                                    callNumber, failure);
+                            return;
+                        }
+                        Object nativeObject = param.getResult();
+                        if (!(nativeObject instanceof Boolean)) {
+                            logI("[MATCHER] skipped non-boolean result, call=" + callNumber +
+                                    ", resultType=" + typeName(nativeObject));
+                            return;
+                        }
+                        boolean nativeResult = (Boolean) nativeObject;
+                        if (nativeResult) {
+                            logI("[MATCHER] call=" + callNumber +
+                                    ", native=true, custom=skipped-native-true");
+                            return;
+                        }
+                        if (param.args == null || param.args.length != 3 ||
+                                !(param.args[0] instanceof String) ||
+                                !(param.args[1] instanceof String) ||
+                                !(param.args[2] instanceof Context)) {
+                            logI("[MATCHER] call=" + callNumber +
+                                    ", native=false, custom=skipped-invalid-arguments");
+                            return;
+                        }
+
+                        String query = (String) param.args[0];
+                        String name = (String) param.args[1];
+                        if (!containsHan(name)) {
+                            logI("[MATCHER] call=" + callNumber +
+                                    ", native=false, custom=skipped-non-Han-name, nameLength=" +
+                                    name.length());
+                            return;
+                        }
+                        if (!isT9Query(query)) {
+                            logI("[MATCHER] call=" + callNumber +
+                                    ", native=false, custom=skipped-invalid-query, query=[" +
+                                    query + "], nameLength=" + name.length());
+                            return;
+                        }
+
+                        Set<String> digitsVariants = makeT9Variants(name);
+                        String hit = null;
+                        for (String digits : digitsVariants) {
+                            if (digits.startsWith(query)) {
+                                hit = digits;
+                                break;
+                            }
+                        }
+                        if (hit != null) {
+                            logI("[MATCHER] call=" + callNumber + ", query=[" + query +
+                                    "], nameLength=" + name.length() +
+                                    ", native=false, custom=matched, t9Prefix=[" + hit + "]");
+                            param.setResult(true);
+                        } else {
+                            logI("[MATCHER] call=" + callNumber + ", query=[" + query +
+                                    "], nameLength=" + name.length() +
+                                    ", native=false, custom=no-match");
+                        }
+                    } catch (Throwable t) {
+                        logError("[MATCHER] custom matching failed; native result preserved, call=" +
+                                callNumber, t);
+                    }
+                }
+            });
+            logI("[MATCHER] " + (installed ? "hook installed: " : "hook already installed: ") +
+                    targetMethod.toGenericString());
+        } catch (Throwable t) {
+            logError("[MATCHER] hook installation failed for " + MATCHER_CLASS +
+                    ".f(String, String, Context): boolean", t);
+        }
+    }
+
+    private static boolean hookOnce(Method method, XC_MethodHook callback) {
+        synchronized (HOOKED_METHODS) {
+            if (HOOKED_METHODS.contains(method)) {
+                logI("Hook already installed: " + method.toGenericString());
+                return false;
+            }
+            XposedBridge.hookMethod(method, callback);
+            HOOKED_METHODS.add(method);
+            return true;
+        }
+    }
+
+    /** Uses the same ICU-derived full-name and initials variants as the AOSP branch. */
+    private static Set<String> makeT9Variants(String name) {
+        Set<String> output = new LinkedHashSet<>();
+        Set<String> pinyinVariants = ChineseT9Hook.makePinyinVariants(name);
+        for (String variant : pinyinVariants) {
+            String normalizedVariant = variant.toLowerCase(Locale.ROOT);
+            String[] words = normalizedVariant.split("[^a-z0-9]+");
+            List<String> wordDigits = new ArrayList<>();
+            for (String word : words) {
+                if (word.isEmpty()) continue;
+                String digits = toT9Digits(word);
+                if (digits != null && !digits.isEmpty()) wordDigits.add(digits);
+            }
+            if (wordDigits.isEmpty()) continue;
+
+            StringBuilder full = new StringBuilder();
+            StringBuilder initials = new StringBuilder();
+            for (String word : wordDigits) {
+                full.append(word);
+                initials.append(word.charAt(0));
+            }
+            addValidVariant(output, full.toString());
+
+            // The spaced variant carries explicit pinyin syllable boundaries (e.g. "zhang san").
+            String trimmedVariant = normalizedVariant.trim();
+            if (trimmedVariant.matches(".*\\s+.*")) {
+                for (String syllable : trimmedVariant.split("\\s+")) {
+                    addValidVariant(output, toT9Digits(syllable));
+                }
+            }
+
+            if (wordDigits.size() > 1) {
+                addValidVariant(output, initials.toString());
+                addWordCombinations(wordDigits, output);
+            }
+            if (output.size() >= MAX_T9_VARIANTS) break;
+        }
+        return output;
+    }
+
+    private static void addWordCombinations(List<String> words, Set<String> output) {
+        int variableWords = Math.min(words.size(), 6);
+        int combinations = 1 << variableWords;
+        for (int mask = 0; mask < combinations && output.size() < MAX_T9_VARIANTS; mask++) {
+            StringBuilder candidate = new StringBuilder();
+            for (int i = 0; i < words.size(); i++) {
+                String word = words.get(i);
+                boolean useFull = i < variableWords && (mask & (1 << i)) != 0;
+                candidate.append(useFull ? word : word.charAt(0));
+            }
+            addValidVariant(output, candidate.toString());
+        }
+    }
+
+    private static void addValidVariant(Set<String> output, String digits) {
+        if (digits != null && !digits.isEmpty() && digits.matches("[2-9]+")) {
+            output.add(digits);
+        }
+    }
+
+    private static String toT9Digits(String value) {
+        StringBuilder result = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                result.append(t9Digit(c));
+            } else if (c >= '2' && c <= '9') {
+                result.append(c);
+            } else {
+                return null;
+            }
+        }
+        return result.toString();
+    }
+
+    private static char t9Digit(char c) {
+        if (c >= 'a' && c <= 'c') return '2';
+        if (c >= 'd' && c <= 'f') return '3';
+        if (c >= 'g' && c <= 'i') return '4';
+        if (c >= 'j' && c <= 'l') return '5';
+        if (c >= 'm' && c <= 'o') return '6';
+        if (c >= 'p' && c <= 's') return '7';
+        if (c >= 't' && c <= 'v') return '8';
+        return '9';
+    }
+
+    private static String encodeDollarSeparated(String digits) {
+        StringBuilder encoded = new StringBuilder(digits.length() * 2);
+        for (int i = 0; i < digits.length(); i++) {
+            encoded.append('$').append(digits.charAt(i));
+        }
+        return encoded.toString();
+    }
+
+    private static boolean isT9Query(String query) {
+        if (query == null || query.isEmpty()) return false;
+        for (int i = 0; i < query.length(); i++) {
+            char c = query.charAt(i);
+            if (c < '2' || c > '9') return false;
+        }
+        return true;
+    }
+
+    private static String join(List<String> values, String separator) {
+        StringBuilder result = new StringBuilder();
+        for (String value : values) {
+            if (result.length() > 0) result.append(separator);
+            result.append(value);
+        }
+        return result.toString();
+    }
+
     private static boolean containsHan(String value) {
+        if (value == null) return false;
         for (int i = 0; i < value.length();) {
             int codePoint = value.codePointAt(i);
             if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
@@ -118,6 +349,10 @@ public final class GoogleDialerHook {
             i += Character.charCount(codePoint);
         }
         return false;
+    }
+
+    private static String typeName(Object value) {
+        return value == null ? "null" : value.getClass().getName();
     }
 
     private static void logI(String message) {

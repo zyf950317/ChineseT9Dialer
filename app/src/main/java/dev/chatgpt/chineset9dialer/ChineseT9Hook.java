@@ -461,7 +461,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         return false;
     }
 
-    private static Set<String> makePinyinVariants(String name) {
+    static Set<String> makePinyinVariants(String name) {
         Set<String> result = new LinkedHashSet<>();
         try {
             // ICU is part of Android; no third-party transliteration library is required.
