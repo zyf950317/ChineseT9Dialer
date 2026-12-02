@@ -15,7 +15,7 @@ import de.robv.android.xposed.XposedBridge;
 /** Independent, read-only diagnostics for Google Dialer's obfuscated name method. */
 public final class GoogleDialerHook {
     private static final String TAG = "ChineseT9-Google";
-    private static final String TARGET_CLASS = "Laeqm";
+    private static final String TARGET_CLASS = "aeqm";
     private static final String TARGET_METHOD = "j";
     private static final AtomicLong CALL_COUNT = new AtomicLong();
     private static final Set<Method> HOOKED_METHODS = new HashSet<>();
