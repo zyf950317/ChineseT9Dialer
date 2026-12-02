@@ -1,11 +1,15 @@
 package dev.chatgpt.chineset9dialer;
 
 import android.content.Context;
+import android.graphics.Typeface;
 import android.icu.text.Transliterator;
+import android.text.SpannableString;
+import android.text.style.StyleSpan;
 import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -29,9 +33,15 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             "com.android.dialer.database.DialerDatabaseHelper";
     private static final String PREFIX_CLASS =
             "com.android.dialer.smartdial.util.SmartDialPrefix";
+    private static final String NAME_HIGHLIGHT_CLASS =
+            "com.android.dialer.searchfragment.common.QueryBoldingUtil";
+    private static final String HIGHLIGHT_TAG = "ChineseT9-Highlight";
     private static final Set<Method> HOOKED_METHODS = new HashSet<>();
+    private static final Set<String> HIGHLIGHT_LOG_KEYS = new HashSet<>();
     private static volatile Method ORIGINAL_GENERATE_NAME_PREFIXES;
     private static final ThreadLocal<Deque<SearchContext>> SEARCH_CONTEXTS = new ThreadLocal<>();
+    private static final Object HIGHLIGHT_TRANSLITERATOR_LOCK = new Object();
+    private static volatile Transliterator HIGHLIGHT_TRANSLITERATOR;
 
     private static final class SearchContext {
         final String query;
@@ -43,11 +53,27 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     }
 
     private static final class PinyinT9Match {
+        // The exact input variant passed to the original generateNamePrefixes().
         final String variant;
+        // The first generated list item whose text starts with the query.
         final String prefix;
         PinyinT9Match(String variant, String prefix) {
             this.variant = variant;
             this.prefix = prefix;
+        }
+    }
+
+    private static final class HighlightSyllable {
+        final int start;
+        final int end;
+        final String pinyin;
+        final String digits;
+
+        HighlightSyllable(int start, int end, String pinyin, String digits) {
+            this.start = start;
+            this.end = end;
+            this.pinyin = pinyin;
+            this.digits = digits;
         }
     }
 
@@ -144,7 +170,314 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             Log.e(TAG, "Unable to install hook; dialer build may be incompatible", t);
         }
 
+        installNameHighlightHook(lpparam.classLoader);
         installDatabaseSearchHooks(lpparam.classLoader);
+    }
+
+    private static void installNameHighlightHook(ClassLoader classLoader) {
+        try {
+            Class<?> utilityClass = XposedHelpers.findClass(
+                    NAME_HIGHLIGHT_CLASS, classLoader);
+            Method method = utilityClass.getDeclaredMethod(
+                    "getNameWithQueryBolded", String.class, String.class, Context.class);
+            if (!Modifier.isStatic(method.getModifiers()) ||
+                    method.getReturnType() != CharSequence.class) {
+                throw new NoSuchMethodException("Unexpected method shape: " +
+                        method.toGenericString());
+            }
+            if (!hookOnce(method, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args == null || param.args.length != 3 ||
+                                !(param.args[0] instanceof String) ||
+                                !(param.args[1] instanceof String) ||
+                                !(param.args[2] instanceof Context)) {
+                            return;
+                        }
+
+                        String query = (String) param.args[0];
+                        String name = (String) param.args[1];
+                        Context context = (Context) param.args[2];
+                        if (!containsHan(name) || !isValidHighlightQuery(query)) return;
+
+                        CharSequence original = param.getResult();
+                        if (original == null || !name.contentEquals(original)) {
+                            highlightDiagOnce(highlightLogKey(query, name, "native-result"),
+                                    "skip: native result is null or text differs; query=[" +
+                                            query + "], name=[" + name + "]");
+                            return;
+                        }
+
+                        PinyinT9Match match = matchesPinyinT9(context, name, query);
+                        if (match == null) {
+                            highlightDiagOnce(highlightLogKey(query, name, "no-match"),
+                                    "pinyinT9=false; query=[" + query +
+                                            "], name=[" + name + "]");
+                            return;
+                        }
+
+                        ArrayList<int[]> ranges = findPinyinHighlightRanges(
+                                name, query, match);
+                        if (ranges.isEmpty()) {
+                            highlightDiagOnce(highlightLogKey(query, name, "unmapped"),
+                                    "pinyinT9=true but candidate has no unique character mapping; query=[" +
+                                            query + "], name=[" + name + "], variant=[" +
+                                            match.variant + "], prefix=[" + match.prefix + "]");
+                            return;
+                        }
+
+                        SpannableString copy = new SpannableString(original);
+                        boolean changed = false;
+                        for (int[] range : ranges) {
+                            if (hasExactBoldSpan(copy, range[0], range[1])) continue;
+                            copy.setSpan(new StyleSpan(Typeface.BOLD), range[0], range[1], 17);
+                            changed = true;
+                        }
+                        if (changed) param.setResult(copy);
+                        highlightDiagOnce(highlightLogKey(query, name, "matched"),
+                                "pinyinT9=true; query=[" + query + "], name=[" + name +
+                                        "], variant=[" + match.variant + "], prefix=[" +
+                                        match.prefix + "], ranges=" + formatHighlightRanges(ranges) +
+                                        ", updated=" + changed);
+                    } catch (Throwable t) {
+                        Log.w(HIGHLIGHT_TAG,
+                                "Highlight computation failed; native result preserved", t);
+                    }
+                }
+            })) {
+                highlightDiag("Hook already installed for " + method.toGenericString());
+                return;
+            }
+            highlightDiag("Hook installed for " + method.toGenericString());
+        } catch (Throwable t) {
+            Log.e(HIGHLIGHT_TAG, "Unable to install QueryBoldingUtil hook", t);
+        }
+    }
+
+    private static boolean isValidHighlightQuery(String query) {
+        if (query == null || query.isEmpty()) return false;
+        for (int i = 0; i < query.length(); i++) {
+            char c = query.charAt(i);
+            if (c < '2' || c > '9') return false;
+        }
+        return true;
+    }
+
+    private static ArrayList<int[]> findPinyinHighlightRanges(
+            String name, String query, PinyinT9Match match) {
+        ArrayList<HighlightSyllable> syllables = buildHighlightSyllables(name);
+        if (syllables == null || syllables.isEmpty()) return new ArrayList<>();
+
+        StringBuilder full = new StringBuilder();
+        StringBuilder initials = new StringBuilder();
+        StringBuilder spaced = new StringBuilder();
+        for (HighlightSyllable syllable : syllables) {
+            full.append(syllable.pinyin);
+            initials.append(syllable.pinyin.charAt(0));
+            if (spaced.length() > 0) spaced.append(' ');
+            spaced.append(syllable.pinyin);
+        }
+
+        String fullVariant = full.toString();
+        String initialsVariant = initials.toString();
+        String spacedVariant = spaced.toString();
+        String matchedVariant = match.variant;
+        if (!matchedVariant.equals(fullVariant) &&
+                !matchedVariant.equals(initialsVariant) &&
+                !matchedVariant.equals(spacedVariant)) {
+            return new ArrayList<>();
+        }
+
+        if (match.prefix == null || !match.prefix.startsWith(query) ||
+                !isT9Digits(match.prefix)) {
+            return new ArrayList<>();
+        }
+
+        boolean[] selected = new boolean[syllables.size()];
+        boolean mapped = false;
+        if (matchedVariant.equals(fullVariant) || matchedVariant.equals(spacedVariant)) {
+            mapped |= mapMatchedPrefix(syllables, query, match.prefix, false, selected);
+        }
+        if (matchedVariant.equals(initialsVariant)) {
+            mapped |= mapMatchedPrefix(syllables, query, match.prefix, true, selected);
+        }
+        if (!mapped) return new ArrayList<>();
+
+        ArrayList<int[]> ranges = new ArrayList<>();
+        int rangeStart = -1;
+        int rangeEnd = -1;
+        for (int i = 0; i < syllables.size(); i++) {
+            if (!selected[i]) continue;
+            HighlightSyllable syllable = syllables.get(i);
+            if (rangeStart >= 0 && rangeEnd == syllable.start) {
+                rangeEnd = syllable.end;
+            } else {
+                if (rangeStart >= 0) ranges.add(new int[]{rangeStart, rangeEnd});
+                rangeStart = syllable.start;
+                rangeEnd = syllable.end;
+            }
+        }
+        if (rangeStart >= 0) ranges.add(new int[]{rangeStart, rangeEnd});
+        return ranges;
+    }
+
+    private static boolean mapMatchedPrefix(
+            ArrayList<HighlightSyllable> syllables, String query, String matchedPrefix,
+            boolean initialsOnly, boolean[] selected) {
+        StringBuilder candidate = new StringBuilder();
+        ArrayList<Integer> digitOwners = new ArrayList<>();
+        for (int i = 0; i < syllables.size(); i++) {
+            HighlightSyllable syllable = syllables.get(i);
+            String digits = initialsOnly
+                    ? syllable.digits.substring(0, 1) : syllable.digits;
+            candidate.append(digits);
+            for (int j = 0; j < digits.length(); j++) digitOwners.add(i);
+        }
+
+        int prefixStart = uniqueIndexOf(candidate.toString(), matchedPrefix);
+        if (prefixStart < 0 || prefixStart + query.length() > digitOwners.size()) return false;
+        for (int i = prefixStart; i < prefixStart + query.length(); i++) {
+            selected[digitOwners.get(i)] = true;
+        }
+        return true;
+    }
+
+    private static int uniqueIndexOf(String text, String candidate) {
+        if (candidate.isEmpty() || candidate.length() > text.length()) return -1;
+        int found = -1;
+        for (int start = 0; start + candidate.length() <= text.length(); start++) {
+            if (!text.startsWith(candidate, start)) continue;
+            if (found >= 0) return -1;
+            found = start;
+        }
+        return found;
+    }
+
+    private static ArrayList<HighlightSyllable> buildHighlightSyllables(String name) {
+        ArrayList<int[]> sourceRanges = new ArrayList<>();
+        for (int offset = 0; offset < name.length();) {
+            int codePoint = name.codePointAt(offset);
+            int end = offset + Character.charCount(codePoint);
+            if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
+                sourceRanges.add(new int[]{offset, end});
+            } else if (!isHighlightSeparator(codePoint)) {
+                // Mixed-script names need a separate, proven character-to-variant map.
+                return null;
+            }
+            offset = end;
+        }
+        if (sourceRanges.isEmpty()) return null;
+
+        String latin = transliterateHighlightName(name);
+        if (latin == null) return null;
+        String[] parts = latin.toLowerCase(Locale.ROOT).split("[^a-z0-9]+");
+        ArrayList<String> pinyinParts = new ArrayList<>();
+        for (String part : parts) {
+            if (part.isEmpty()) continue;
+            if (!part.matches("[a-z]+")) return null;
+            pinyinParts.add(part);
+        }
+        if (pinyinParts.size() != sourceRanges.size()) return null;
+
+        ArrayList<HighlightSyllable> syllables = new ArrayList<>();
+        for (int i = 0; i < sourceRanges.size(); i++) {
+            int[] range = sourceRanges.get(i);
+            String pinyin = pinyinParts.get(i);
+            String digits = pinyinToT9Digits(pinyin);
+            if (digits == null || digits.isEmpty()) return null;
+            syllables.add(new HighlightSyllable(range[0], range[1], pinyin, digits));
+        }
+        return syllables;
+    }
+
+    private static boolean isHighlightSeparator(int codePoint) {
+        if (Character.isWhitespace(codePoint)) return true;
+        int type = Character.getType(codePoint);
+        return type == Character.CONNECTOR_PUNCTUATION ||
+                type == Character.DASH_PUNCTUATION ||
+                type == Character.START_PUNCTUATION ||
+                type == Character.END_PUNCTUATION ||
+                type == Character.INITIAL_QUOTE_PUNCTUATION ||
+                type == Character.FINAL_QUOTE_PUNCTUATION ||
+                type == Character.OTHER_PUNCTUATION ||
+                type == Character.SPACE_SEPARATOR ||
+                type == Character.LINE_SEPARATOR ||
+                type == Character.PARAGRAPH_SEPARATOR;
+    }
+
+    private static String transliterateHighlightName(String name) {
+        synchronized (HIGHLIGHT_TRANSLITERATOR_LOCK) {
+            if (HIGHLIGHT_TRANSLITERATOR == null) {
+                HIGHLIGHT_TRANSLITERATOR = Transliterator.getInstance(
+                        "Han-Latin; Latin-ASCII");
+            }
+            return HIGHLIGHT_TRANSLITERATOR.transliterate(name);
+        }
+    }
+
+    private static String pinyinToT9Digits(String pinyin) {
+        StringBuilder digits = new StringBuilder(pinyin.length());
+        for (int i = 0; i < pinyin.length(); i++) {
+            char c = pinyin.charAt(i);
+            if (c >= 'a' && c <= 'c') digits.append('2');
+            else if (c >= 'd' && c <= 'f') digits.append('3');
+            else if (c >= 'g' && c <= 'i') digits.append('4');
+            else if (c >= 'j' && c <= 'l') digits.append('5');
+            else if (c >= 'm' && c <= 'o') digits.append('6');
+            else if (c >= 'p' && c <= 's') digits.append('7');
+            else if (c >= 't' && c <= 'v') digits.append('8');
+            else if (c >= 'w' && c <= 'z') digits.append('9');
+            else return null;
+        }
+        return digits.toString();
+    }
+
+    private static boolean isT9Digits(String value) {
+        if (value == null || value.isEmpty()) return false;
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) < '2' || value.charAt(i) > '9') return false;
+        }
+        return true;
+    }
+
+    private static boolean hasExactBoldSpan(
+            SpannableString text, int start, int end) {
+        StyleSpan[] spans = text.getSpans(start, end, StyleSpan.class);
+        for (StyleSpan span : spans) {
+            if (text.getSpanStart(span) == start && text.getSpanEnd(span) == end &&
+                    (span.getStyle() & Typeface.BOLD) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String formatHighlightRanges(ArrayList<int[]> ranges) {
+        StringBuilder result = new StringBuilder("[");
+        for (int i = 0; i < ranges.size(); i++) {
+            if (i > 0) result.append(", ");
+            result.append(ranges.get(i)[0]).append('-').append(ranges.get(i)[1]);
+        }
+        return result.append(']').toString();
+    }
+
+    private static void highlightDiag(String message) {
+        Log.i(HIGHLIGHT_TAG, message);
+    }
+
+    private static void highlightDiagOnce(String key, String message) {
+        synchronized (HIGHLIGHT_LOG_KEYS) {
+            if (HIGHLIGHT_LOG_KEYS.contains(key)) return;
+            if (HIGHLIGHT_LOG_KEYS.size() >= 256) HIGHLIGHT_LOG_KEYS.clear();
+            HIGHLIGHT_LOG_KEYS.add(key);
+        }
+        highlightDiag(message);
+    }
+
+    private static String highlightLogKey(String query, String name, String status) {
+        return query.length() + ":" + query.hashCode() + ":" + name.length() + ":" +
+                name.hashCode() + ":" + status;
     }
 
     private static void installDatabaseSearchHooks(ClassLoader classLoader) {
