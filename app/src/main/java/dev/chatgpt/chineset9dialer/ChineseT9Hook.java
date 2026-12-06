@@ -201,6 +201,9 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                         Context context = (Context) param.args[2];
                         if (!containsHan(name) || !isValidHighlightQuery(query)) return;
 
+                        highlightDiagOnce(highlightLogKey(query, name, "invoked"),
+                                "hook invoked; query=[" + query + "], name=[" + name + "]");
+
                         Object nativeResult = param.getResult();
                         if (!(nativeResult instanceof CharSequence)) {
                             highlightDiagOnce(highlightLogKey(query, name, "native-result-type"),
@@ -276,7 +279,11 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     private static ArrayList<int[]> findPinyinHighlightRanges(
             String name, String query, PinyinT9Match match) {
         ArrayList<HighlightSyllable> syllables = buildHighlightSyllables(name);
-        if (syllables == null || syllables.isEmpty()) return new ArrayList<>();
+        if (syllables == null || syllables.isEmpty() ||
+                match.variant == null || match.prefix == null ||
+                !match.prefix.startsWith(query) || !isT9Digits(match.prefix)) {
+            return new ArrayList<>();
+        }
 
         StringBuilder full = new StringBuilder();
         StringBuilder initials = new StringBuilder();
@@ -288,30 +295,38 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             spaced.append(syllable.pinyin);
         }
 
-        String fullVariant = full.toString();
-        String initialsVariant = initials.toString();
-        String spacedVariant = spaced.toString();
-        String matchedVariant = match.variant;
-        if (!matchedVariant.equals(fullVariant) &&
-                !matchedVariant.equals(initialsVariant) &&
-                !matchedVariant.equals(spacedVariant)) {
+        String matchedVariant = match.variant.toLowerCase(Locale.ROOT);
+        boolean initialsOnly;
+        if (matchedVariant.startsWith(full.toString())) {
+            initialsOnly = false;
+        } else if (matchedVariant.startsWith(initials.toString())) {
+            initialsOnly = true;
+        } else if (matchedVariant.startsWith(spaced.toString())) {
+            initialsOnly = false;
+        } else {
             return new ArrayList<>();
         }
 
-        if (match.prefix == null || !match.prefix.startsWith(query) ||
-                !isT9Digits(match.prefix)) {
-            return new ArrayList<>();
+        // The query must map unambiguously inside the Han portion. Digits belonging
+        // to a Latin suffix are deliberately never mapped onto a Han character.
+        StringBuilder candidate = new StringBuilder();
+        ArrayList<Integer> digitOwners = new ArrayList<>();
+        for (int i = 0; i < syllables.size(); i++) {
+            HighlightSyllable syllable = syllables.get(i);
+            String digits = initialsOnly
+                    ? syllable.digits.substring(0, 1) : syllable.digits;
+            candidate.append(digits);
+            for (int j = 0; j < digits.length(); j++) digitOwners.add(i);
         }
 
+        int queryStart = uniqueIndexOf(candidate.toString(), query);
+        if (queryStart < 0 || queryStart + query.length() > digitOwners.size()) {
+            return new ArrayList<>();
+        }
         boolean[] selected = new boolean[syllables.size()];
-        boolean mapped = false;
-        if (matchedVariant.equals(fullVariant) || matchedVariant.equals(spacedVariant)) {
-            mapped |= mapMatchedPrefix(syllables, query, match.prefix, false, selected);
+        for (int i = queryStart; i < queryStart + query.length(); i++) {
+            selected[digitOwners.get(i)] = true;
         }
-        if (matchedVariant.equals(initialsVariant)) {
-            mapped |= mapMatchedPrefix(syllables, query, match.prefix, true, selected);
-        }
-        if (!mapped) return new ArrayList<>();
 
         ArrayList<int[]> ranges = new ArrayList<>();
         int rangeStart = -1;
@@ -331,27 +346,6 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         return ranges;
     }
 
-    private static boolean mapMatchedPrefix(
-            ArrayList<HighlightSyllable> syllables, String query, String matchedPrefix,
-            boolean initialsOnly, boolean[] selected) {
-        StringBuilder candidate = new StringBuilder();
-        ArrayList<Integer> digitOwners = new ArrayList<>();
-        for (int i = 0; i < syllables.size(); i++) {
-            HighlightSyllable syllable = syllables.get(i);
-            String digits = initialsOnly
-                    ? syllable.digits.substring(0, 1) : syllable.digits;
-            candidate.append(digits);
-            for (int j = 0; j < digits.length(); j++) digitOwners.add(i);
-        }
-
-        int prefixStart = uniqueIndexOf(candidate.toString(), matchedPrefix);
-        if (prefixStart < 0 || prefixStart + query.length() > digitOwners.size()) return false;
-        for (int i = prefixStart; i < prefixStart + query.length(); i++) {
-            selected[digitOwners.get(i)] = true;
-        }
-        return true;
-    }
-
     private static int uniqueIndexOf(String text, String candidate) {
         if (candidate.isEmpty() || candidate.length() > text.length()) return -1;
         int found = -1;
@@ -365,20 +359,21 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
     private static ArrayList<HighlightSyllable> buildHighlightSyllables(String name) {
         ArrayList<int[]> sourceRanges = new ArrayList<>();
+        StringBuilder hanOnly = new StringBuilder();
         for (int offset = 0; offset < name.length();) {
             int codePoint = name.codePointAt(offset);
             int end = offset + Character.charCount(codePoint);
             if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
                 sourceRanges.add(new int[]{offset, end});
-            } else if (!isHighlightSeparator(codePoint)) {
-                // Mixed-script names need a separate, proven character-to-variant map.
-                return null;
+                hanOnly.appendCodePoint(codePoint);
             }
             offset = end;
         }
         if (sourceRanges.isEmpty()) return null;
 
-        String latin = transliterateHighlightName(name);
+        // Transliterate only Han characters. Latin suffixes and metadata in contact
+        // display names must not invalidate the character-to-pinyin position map.
+        String latin = transliterateHighlightName(hanOnly.toString());
         if (latin == null) return null;
         String[] parts = latin.toLowerCase(Locale.ROOT).split("[^a-z0-9]+");
         ArrayList<String> pinyinParts = new ArrayList<>();
