@@ -278,7 +278,8 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
     private static ArrayList<int[]> findPinyinHighlightRanges(
             String name, String query, PinyinT9Match match) {
-        ArrayList<HighlightSyllable> syllables = buildHighlightSyllables(name);
+        ArrayList<HighlightSyllable> syllables =
+                buildHighlightSyllables(name, match.variant);
         if (syllables == null || syllables.isEmpty() ||
                 match.variant == null || match.prefix == null ||
                 !match.prefix.startsWith(query) || !isT9Digits(match.prefix)) {
@@ -357,42 +358,103 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         return found;
     }
 
-    private static ArrayList<HighlightSyllable> buildHighlightSyllables(String name) {
+    private static ArrayList<HighlightSyllable> buildHighlightSyllables(
+            String name, String matchedVariant) {
+        if (matchedVariant == null) return null;
         ArrayList<int[]> sourceRanges = new ArrayList<>();
-        StringBuilder hanOnly = new StringBuilder();
+        ArrayList<String[]> options = new ArrayList<>();
         for (int offset = 0; offset < name.length();) {
             int codePoint = name.codePointAt(offset);
             int end = offset + Character.charCount(codePoint);
             if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
+                String[] readings = getPinyinOptions(codePoint, options.isEmpty());
+                if (readings == null || readings.length == 0) return null;
                 sourceRanges.add(new int[]{offset, end});
-                hanOnly.appendCodePoint(codePoint);
+                options.add(readings);
             }
             offset = end;
         }
         if (sourceRanges.isEmpty()) return null;
+        int[] attempts = new int[]{0};
+        return findHighlightSyllableMapping(
+                sourceRanges, options, matchedVariant.toLowerCase(Locale.ROOT),
+                0, new ArrayList<HighlightSyllable>(), attempts);
+    }
 
-        // Transliterate only Han characters. Latin suffixes and metadata in contact
-        // display names must not invalidate the character-to-pinyin position map.
-        String latin = transliterateHighlightName(hanOnly.toString());
-        if (latin == null) return null;
-        String[] parts = latin.toLowerCase(Locale.ROOT).split("[^a-z0-9]+");
-        ArrayList<String> pinyinParts = new ArrayList<>();
-        for (String part : parts) {
-            if (part.isEmpty()) continue;
-            if (!part.matches("[a-z]+")) return null;
-            pinyinParts.add(part);
+    private static ArrayList<HighlightSyllable> findHighlightSyllableMapping(
+            ArrayList<int[]> sourceRanges, ArrayList<String[]> options,
+            String matchedVariant, int index,
+            ArrayList<HighlightSyllable> chosen, int[] attempts) {
+        if (attempts[0]++ > 256) return null;
+        if (index == options.size()) {
+            StringBuilder full = new StringBuilder();
+            StringBuilder initials = new StringBuilder();
+            StringBuilder spaced = new StringBuilder();
+            for (HighlightSyllable syllable : chosen) {
+                full.append(syllable.pinyin);
+                initials.append(syllable.pinyin.charAt(0));
+                if (spaced.length() > 0) spaced.append(' ');
+                spaced.append(syllable.pinyin);
+            }
+            if (matchedVariant.startsWith(full.toString()) ||
+                    matchedVariant.startsWith(initials.toString()) ||
+                    matchedVariant.startsWith(spaced.toString())) {
+                return new ArrayList<>(chosen);
+            }
+            return null;
         }
-        if (pinyinParts.size() != sourceRanges.size()) return null;
 
-        ArrayList<HighlightSyllable> syllables = new ArrayList<>();
-        for (int i = 0; i < sourceRanges.size(); i++) {
-            int[] range = sourceRanges.get(i);
-            String pinyin = pinyinParts.get(i);
+        int[] range = sourceRanges.get(index);
+        for (String pinyin : options.get(index)) {
             String digits = pinyinToT9Digits(pinyin);
-            if (digits == null || digits.isEmpty()) return null;
-            syllables.add(new HighlightSyllable(range[0], range[1], pinyin, digits));
+            if (digits == null || digits.isEmpty()) continue;
+            chosen.add(new HighlightSyllable(range[0], range[1], pinyin, digits));
+            ArrayList<HighlightSyllable> result = findHighlightSyllableMapping(
+                    sourceRanges, options, matchedVariant, index + 1, chosen, attempts);
+            chosen.remove(chosen.size() - 1);
+            if (result != null) return result;
+            if (attempts[0] > 256) return null;
         }
-        return syllables;
+        return null;
+    }
+
+    private static String[] getPinyinOptions(int codePoint, boolean surnamePosition) {
+        LinkedHashSet<String> readings = new LinkedHashSet<>();
+        String original = transliterateHighlightName(
+                new String(Character.toChars(codePoint))).toLowerCase(Locale.ROOT);
+        String[] originalParts = original.split("[^a-z]+");
+        if (originalParts.length == 1 && !originalParts[0].isEmpty()) {
+            readings.add(originalParts[0]);
+        } else {
+            for (String part : originalParts) {
+                if (!part.isEmpty()) readings.add(part);
+            }
+        }
+        String[] alternatives = surnamePosition
+                ? getPolyphonicReadings(codePoint) : null;
+        if (alternatives != null) {
+            for (String alternative : alternatives) readings.add(alternative);
+        }
+        return readings.isEmpty() ? null : readings.toArray(new String[0]);
+    }
+
+    private static String[] getPolyphonicReadings(int codePoint) {
+        // Curated surname/common-name readings. ICU's default reading is retained;
+        // these are additional candidates, never replacements.
+        switch (codePoint) {
+            case 0x5355: return new String[]{"shan"}; // 单 (surname)
+            case 0x533A: return new String[]{"ou"};  // 区 (surname)
+            case 0x4EC7: return new String[]{"qiu"}; // 仇 (surname)
+            case 0x89E3: return new String[]{"xie"}; // 解 (surname)
+            case 0x66FE: return new String[]{"zeng"};// 曾 (surname)
+            case 0x67E5: return new String[]{"zha"}; // 查 (surname)
+            case 0x4E50: return new String[]{"yue"}; // 乐 (surname)
+            case 0x76D6: return new String[]{"ge"};  // 盖 (surname)
+            case 0x7F2A: return new String[]{"miao"};// 缪 (surname)
+            case 0x53EC: return new String[]{"shao"};// 召 (surname)
+            case 0x67CF: return new String[]{"bo"};  // 柏 (surname)
+            default: return null;
+        }
     }
 
     private static boolean isHighlightSeparator(int codePoint) {
@@ -798,6 +860,51 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         return false;
     }
 
+    private static void addPolyphonicPinyinVariants(
+            String name, Set<String> output) {
+        ArrayList<String[]> options = new ArrayList<>();
+        for (int offset = 0; offset < name.length();) {
+            int codePoint = name.codePointAt(offset);
+            offset += Character.charCount(codePoint);
+            if (Character.UnicodeScript.of(codePoint) != Character.UnicodeScript.HAN) {
+                continue;
+            }
+            String[] readings = getPinyinOptions(codePoint, options.isEmpty());
+            if (readings == null || readings.length == 0) continue;
+            options.add(readings);
+        }
+        if (options.isEmpty()) return;
+        int[] attempts = new int[]{0};
+        addPolyphonicVariantsRecursive(options, 0, new ArrayList<String>(), output, attempts);
+    }
+
+    private static void addPolyphonicVariantsRecursive(
+            ArrayList<String[]> options, int index, ArrayList<String> chosen,
+            Set<String> output, int[] attempts) {
+        if (attempts[0]++ > 256 || output.size() >= 128) return;
+        if (index == options.size()) {
+            StringBuilder full = new StringBuilder();
+            StringBuilder initials = new StringBuilder();
+            StringBuilder spaced = new StringBuilder();
+            for (String syllable : chosen) {
+                full.append(syllable);
+                initials.append(syllable.charAt(0));
+                if (spaced.length() > 0) spaced.append(' ');
+                spaced.append(syllable);
+            }
+            if (full.length() > 0) output.add(full.toString());
+            if (initials.length() > 0) output.add(initials.toString());
+            if (spaced.length() > 0) output.add(spaced.toString());
+            return;
+        }
+        for (String reading : options.get(index)) {
+            chosen.add(reading);
+            addPolyphonicVariantsRecursive(options, index + 1, chosen, output, attempts);
+            chosen.remove(chosen.size() - 1);
+            if (attempts[0] > 256 || output.size() >= 128) return;
+        }
+    }
+
     static Set<String> makePinyinVariants(String name) {
         Set<String> result = new LinkedHashSet<>();
         try {
@@ -818,6 +925,10 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
             String spaced = latin.replaceAll("[^a-z0-9]+", " ").trim();
             if (!spaced.isEmpty()) result.add(spaced);
+
+            // Add candidate readings for known polyphonic Han characters while
+            // preserving ICU's original pronunciation as the first/default path.
+            addPolyphonicPinyinVariants(name, result);
         } catch (Throwable t) {
             XposedBridge.log("[ChineseT9] ICU transliteration error: " +
                     Log.getStackTraceString(t));

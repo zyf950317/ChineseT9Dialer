@@ -6,5 +6,9 @@
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription" android:value="为 AOSP/Google Dialer 增加中文拼音 T9 联系人搜索" />
         <meta-data android:name="xposedminversion" android:value="82" />
+        <!-- Legacy Xposed/LSPosed modules use xposedscope metadata for recommended scope. -->
+        <meta-data
+            android:name="xposedscope"
+            android:value="com.android.dialer;com.google.android.dialer" />
     </application>
 </manifest>
