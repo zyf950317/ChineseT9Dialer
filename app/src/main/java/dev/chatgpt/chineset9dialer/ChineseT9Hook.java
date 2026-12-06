@@ -10,6 +10,12 @@ import android.util.Log;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -42,6 +48,9 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     private static final ThreadLocal<Deque<SearchContext>> SEARCH_CONTEXTS = new ThreadLocal<>();
     private static final Object HIGHLIGHT_TRANSLITERATOR_LOCK = new Object();
     private static volatile Transliterator HIGHLIGHT_TRANSLITERATOR;
+    private static final String MODULE_PACKAGE = "dev.chatgpt.chineset9dialer";
+    private static volatile Map<Integer, String[]> PINYIN_DATA;
+    private static final Object PINYIN_DATA_LOCK = new Object();
 
     private static final class SearchContext {
         final String query;
@@ -134,7 +143,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                         }
 
                         ArrayList output = (ArrayList) result;
-                        Set<String> variants = makePinyinVariants(name);
+                        Set<String> variants = makePinyinVariants(name, (Context) param.args[0]);
                         diag("PINYIN VARIANTS: " + variants);
 
                         for (String variant : variants) {
@@ -230,7 +239,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                         }
 
                         ArrayList<int[]> ranges = findPinyinHighlightRanges(
-                                name, query, match);
+                                name, query, match, context);
                         if (ranges.isEmpty()) {
                             highlightDiagOnce(highlightLogKey(query, name, "unmapped"),
                                     "pinyinT9=true but candidate has no unique character mapping; query=[" +
@@ -277,9 +286,9 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     }
 
     private static ArrayList<int[]> findPinyinHighlightRanges(
-            String name, String query, PinyinT9Match match) {
+            String name, String query, PinyinT9Match match, Context context) {
         ArrayList<HighlightSyllable> syllables =
-                buildHighlightSyllables(name, match.variant);
+                buildHighlightSyllables(name, match.variant, context);
         if (syllables == null || syllables.isEmpty() ||
                 match.variant == null || match.prefix == null ||
                 !match.prefix.startsWith(query) || !isT9Digits(match.prefix)) {
@@ -359,7 +368,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     }
 
     private static ArrayList<HighlightSyllable> buildHighlightSyllables(
-            String name, String matchedVariant) {
+            String name, String matchedVariant, Context context) {
         if (matchedVariant == null) return null;
         ArrayList<int[]> sourceRanges = new ArrayList<>();
         ArrayList<String[]> options = new ArrayList<>();
@@ -367,7 +376,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             int codePoint = name.codePointAt(offset);
             int end = offset + Character.charCount(codePoint);
             if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
-                String[] readings = getPinyinOptions(codePoint, options.isEmpty());
+                String[] readings = getPinyinOptions(codePoint, context);
                 if (readings == null || readings.length == 0) return null;
                 sourceRanges.add(new int[]{offset, end});
                 options.add(readings);
@@ -418,7 +427,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         return null;
     }
 
-    private static String[] getPinyinOptions(int codePoint, boolean surnamePosition) {
+    private static String[] getPinyinOptions(int codePoint, Context context) {
         LinkedHashSet<String> readings = new LinkedHashSet<>();
         String original = transliterateHighlightName(
                 new String(Character.toChars(codePoint))).toLowerCase(Locale.ROOT);
@@ -430,31 +439,82 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                 if (!part.isEmpty()) readings.add(part);
             }
         }
-        String[] alternatives = surnamePosition
-                ? getPolyphonicReadings(codePoint) : null;
+        String[] alternatives = getBundledReadings(codePoint, context);
         if (alternatives != null) {
             for (String alternative : alternatives) readings.add(alternative);
         }
         return readings.isEmpty() ? null : readings.toArray(new String[0]);
     }
 
-    private static String[] getPolyphonicReadings(int codePoint) {
-        // Curated surname/common-name readings. ICU's default reading is retained;
-        // these are additional candidates, never replacements.
-        switch (codePoint) {
-            case 0x5355: return new String[]{"shan"}; // 单 (surname)
-            case 0x533A: return new String[]{"ou"};  // 区 (surname)
-            case 0x4EC7: return new String[]{"qiu"}; // 仇 (surname)
-            case 0x89E3: return new String[]{"xie"}; // 解 (surname)
-            case 0x66FE: return new String[]{"zeng"};// 曾 (surname)
-            case 0x67E5: return new String[]{"zha"}; // 查 (surname)
-            case 0x4E50: return new String[]{"yue"}; // 乐 (surname)
-            case 0x76D6: return new String[]{"ge"};  // 盖 (surname)
-            case 0x7F2A: return new String[]{"miao"};// 缪 (surname)
-            case 0x53EC: return new String[]{"shao"};// 召 (surname)
-            case 0x67CF: return new String[]{"bo"};  // 柏 (surname)
-            default: return null;
+    private static String[] getBundledReadings(int codePoint, Context targetContext) {
+        Map<Integer, String[]> data = PINYIN_DATA;
+        if (data == null) {
+            synchronized (PINYIN_DATA_LOCK) {
+                data = PINYIN_DATA;
+                if (data == null) {
+                    data = loadPinyinData(targetContext);
+                    PINYIN_DATA = data;
+                }
+            }
         }
+        return data.get(codePoint);
+    }
+
+    private static Map<Integer, String[]> loadPinyinData(Context targetContext) {
+        Map<Integer, String[]> result = new HashMap<>();
+        try {
+            Context moduleContext = targetContext.createPackageContext(
+                    MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY);
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    moduleContext.getAssets().open("pinyin-data.txt"),
+                    StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty() || line.startsWith("#") || !line.startsWith("U+")) {
+                        continue;
+                    }
+                    int colon = line.indexOf(':');
+                    if (colon < 3) continue;
+                    try {
+                        int codePoint = Integer.parseInt(line.substring(2, colon).trim(), 16);
+                        int comment = line.indexOf('#', colon + 1);
+                        String readingText = (comment >= 0
+                                ? line.substring(colon + 1, comment)
+                                : line.substring(colon + 1)).trim();
+                        LinkedHashSet<String> readings = new LinkedHashSet<>();
+                        for (String raw : readingText.split(",")) {
+                            String normalized = normalizePinyin(raw);
+                            if (!normalized.isEmpty()) readings.add(normalized);
+                        }
+                        if (!readings.isEmpty()) {
+                            result.put(codePoint, readings.toArray(new String[0]));
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // Ignore malformed or future data rows.
+                    }
+                }
+            }
+            diag("Loaded bundled single-character pinyin data: " + result.size() + " entries");
+        } catch (Throwable t) {
+            diag("Unable to load bundled pinyin-data.txt; ICU-only fallback active: " + t);
+        }
+        return result;
+    }
+
+    private static String normalizePinyin(String value) {
+        String decomposed = Normalizer.normalize(value.trim().toLowerCase(Locale.ROOT),
+                Normalizer.Form.NFD);
+        StringBuilder result = new StringBuilder(decomposed.length());
+        for (int i = 0; i < decomposed.length(); i++) {
+            char c = decomposed.charAt(i);
+            int type = Character.getType(c);
+            if (type == Character.NON_SPACING_MARK ||
+                    type == Character.COMBINING_SPACING_MARK ||
+                    type == Character.ENCLOSING_MARK) continue;
+            if (c >= 'a' && c <= 'z') result.append(c);
+        }
+        return result.toString();
     }
 
     private static boolean isHighlightSeparator(int codePoint) {
@@ -660,7 +720,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             Context context, String name, String query) throws Throwable {
         Method original = ORIGINAL_GENERATE_NAME_PREFIXES;
         if (original == null) return null;
-        for (String variant : makePinyinVariants(name)) {
+        for (String variant : makePinyinVariants(name, context)) {
             if (variant.isEmpty()) continue;
             Object generated = XposedBridge.invokeOriginalMethod(
                     original, null, new Object[]{context, variant});
@@ -861,7 +921,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     }
 
     private static void addPolyphonicPinyinVariants(
-            String name, Set<String> output) {
+            String name, Set<String> output, Context context) {
         ArrayList<String[]> options = new ArrayList<>();
         for (int offset = 0; offset < name.length();) {
             int codePoint = name.codePointAt(offset);
@@ -869,7 +929,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             if (Character.UnicodeScript.of(codePoint) != Character.UnicodeScript.HAN) {
                 continue;
             }
-            String[] readings = getPinyinOptions(codePoint, options.isEmpty());
+            String[] readings = getPinyinOptions(codePoint, context);
             if (readings == null || readings.length == 0) continue;
             options.add(readings);
         }
@@ -905,7 +965,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         }
     }
 
-    static Set<String> makePinyinVariants(String name) {
+    static Set<String> makePinyinVariants(String name, Context context) {
         Set<String> result = new LinkedHashSet<>();
         try {
             // ICU is part of Android; no third-party transliteration library is required.
@@ -926,9 +986,9 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             String spaced = latin.replaceAll("[^a-z0-9]+", " ").trim();
             if (!spaced.isEmpty()) result.add(spaced);
 
-            // Add candidate readings for known polyphonic Han characters while
-            // preserving ICU's original pronunciation as the first/default path.
-            addPolyphonicPinyinVariants(name, result);
+            // Add data-backed readings for every Han character while preserving ICU's
+            // original pronunciation as the first/default path.
+            addPolyphonicPinyinVariants(name, result, context);
         } catch (Throwable t) {
             XposedBridge.log("[ChineseT9] ICU transliteration error: " +
                     Log.getStackTraceString(t));

@@ -81,7 +81,7 @@ public final class GoogleDialerHook {
                         }
 
                         String originalIndex = (String) originalObject;
-                        Set<String> digitsVariants = makeT9Variants(name);
+                        Set<String> digitsVariants = makeT9Variants(name, (Context) param.args[0]);
                         if (digitsVariants.isEmpty()) {
                             logI("[INDEX] skipped: no valid pinyin T9 variants, call=" +
                                     callNumber + ", nameLength=" + name.length());
@@ -183,7 +183,7 @@ public final class GoogleDialerHook {
                             return;
                         }
 
-                        Set<String> digitsVariants = makeT9Variants(name);
+                        Set<String> digitsVariants = makeT9Variants(name, (Context) param.args[2]);
                         String hit = null;
                         for (String digits : digitsVariants) {
                             if (digits.startsWith(query)) {
@@ -227,10 +227,10 @@ public final class GoogleDialerHook {
         }
     }
 
-    /** Uses the same ICU-derived full-name and initials variants as the AOSP branch. */
-    private static Set<String> makeT9Variants(String name) {
+    /** Uses the same ICU + bundled-data pinyin variants as the AOSP branch. */
+    private static Set<String> makeT9Variants(String name, Context context) {
         Set<String> output = new LinkedHashSet<>();
-        Set<String> pinyinVariants = ChineseT9Hook.makePinyinVariants(name);
+        Set<String> pinyinVariants = ChineseT9Hook.makePinyinVariants(name, context);
         for (String variant : pinyinVariants) {
             String normalizedVariant = variant.toLowerCase(Locale.ROOT);
             String[] words = normalizedVariant.split("[^a-z0-9]+");
