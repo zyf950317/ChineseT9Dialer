@@ -509,10 +509,6 @@ public final class GoogleDialerHook {
     }
 
     /**
-     * xkx.aE returns an ailt grouped-result object. Track reads from that exact
-     * object to identify the adapter/list consumer after the grouping stage.
-     */
-    private static void installGroupedResultAccessHooks(ClassLoad    /**
      * xkx.aE is declared with interface return type ailt, but runtime logs show
      * its concrete result is aipz. Hook the concrete implementation. Skip
      * abstract inherited methods: Xposed rejects those and one rejection used
@@ -576,7 +572,12 @@ public final class GoogleDialerHook {
             logError("[RESULT-GROUP-READ] unable to hook aipz concrete result", t);
         }
     }
-append(", ");
+
+    private static String describeArgs(Object[] args, int maxLength) {
+        if (args == null) return "null";
+        StringBuilder out = new StringBuilder("[");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) out.append(", ");
             out.append(i).append(":").append(safeDescribe(args[i], 900));
             if (out.length() >= maxLength) break;
         }
