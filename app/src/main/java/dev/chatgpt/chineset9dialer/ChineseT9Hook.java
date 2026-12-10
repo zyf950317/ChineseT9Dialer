@@ -11,6 +11,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
@@ -481,14 +482,19 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         diag("POLY DATA LOAD BEGIN: modulePackage=" + MODULE_PACKAGE +
                 ", targetPackage=" + targetContext.getPackageName());
         try {
-            Context moduleContext = targetContext.createPackageContext(
-                    MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY);
-            diag("POLY DATA CONTEXT OK: package=" + moduleContext.getPackageName() +
-                    ", assets=" + moduleContext.getAssets().getClass().getName());
+            // The target app's PackageManager may hide the LSPosed module package.
+            // Read the asset directly from the module APK through the module classloader.
+            ClassLoader moduleClassLoader = ChineseT9Hook.class.getClassLoader();
+            diag("POLY DATA CLASSLOADER: " + String.valueOf(moduleClassLoader));
+            InputStream assetStream = moduleClassLoader == null ? null
+                    : moduleClassLoader.getResourceAsStream("assets/pinyin-data.txt");
+            if (assetStream == null) {
+                throw new java.io.FileNotFoundException(
+                        "Module classloader cannot find assets/pinyin-data.txt");
+            }
+            diag("POLY DATA ASSET OPEN OK: assets/pinyin-data.txt via module classloader");
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                    moduleContext.getAssets().open("pinyin-data.txt"),
-                    StandardCharsets.UTF_8))) {
-                diag("POLY DATA ASSET OPEN OK: pinyin-data.txt");
+                    assetStream, StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     lineCount++;
