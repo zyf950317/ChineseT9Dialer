@@ -49,6 +49,7 @@ public final class GoogleDialerHook {
         installResultListAccessHooks(classLoader);
         installResultTransformHook(classLoader);
         installResultConsumerHook(classLoader);
+        installGroupedResultAccessHooks(classLoader);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -465,9 +466,20 @@ public final class GoogleDialerHook {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         String trace = RESULT_CONSUMER_TRACE.get();
                         if (trace == null) return;
+                        StringBuilder caller = new StringBuilder();
+                        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+                        int count = 0;
+                        for (StackTraceElement frame : frames) {
+                            String cls = frame.getClassName();
+                            if (cls.contains("xposed") || cls.contains("Xposed")) continue;
+                            if (count++ >= 12) break;
+                            if (caller.length() > 0) caller.append(" <- ");
+                            caller.append(cls).append(".").append(frame.getMethodName());
+                        }
                         logI("[RESULT-CONSUMER] BEFORE target=[" + trace +
                                 "], method=" + method.toGenericString() +
-                                ", args=[" + describeArgs(param.args, 3200) + "]");
+                                ", args=[" + describeArgs(param.args, 3200) + "]" +
+                                ", caller=[" + caller + "]");
                     }
 
                     @Override
@@ -476,10 +488,16 @@ public final class GoogleDialerHook {
                         if (trace == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
+                        String resultText = safeDescribe(result, 4200);
+                        boolean tracked = result != null && "ailt".equals(typeName(result)) &&
+                                resultText.contains("王圳");
+                        if (tracked) TRACED_RESULTS.add(result);
                         logI("[RESULT-CONSUMER] AFTER target=[" + trace +
                                 "], method=" + method.toGenericString() +
                                 ", resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 4200) + "]");
+                                ", resultIdentity=" + (result == null ? 0 : System.identityHashCode(result)) +
+                                ", trackedGroupedResult=" + tracked +
+                                ", result=[" + resultText + "]");
                         RESULT_CONSUMER_TRACE.remove();
                     }
                 })) installed++;
@@ -487,6 +505,66 @@ public final class GoogleDialerHook {
             logI("[RESULT-CONSUMER] xkx.aE hooks installed=" + installed);
         } catch (Throwable t) {
             logError("[RESULT-CONSUMER] unable to hook xkx.aE", t);
+        }
+    }
+
+    /**
+     * xkx.aE returns an ailt grouped-result object. Track reads from that exact
+     * object to identify the adapter/list consumer after the grouping stage.
+     */
+    private static void installGroupedResultAccessHooks(ClassLoader classLoader) {
+        try {
+            Class<?> groupedClass = Class.forName("ailt", false, classLoader);
+            Set<Method> candidates = new LinkedHashSet<>();
+            Class<?> current = groupedClass;
+            while (current != null && current != Object.class) {
+                for (Method method : current.getDeclaredMethods()) {
+                    String name = method.getName();
+                    Class<?>[] params = method.getParameterTypes();
+                    boolean relevant =
+                            ("get".equals(name) && params.length == 1 && params[0] == int.class) ||
+                            ("size".equals(name) && params.length == 0) ||
+                            ("iterator".equals(name) && params.length == 0) ||
+                            ("toArray".equals(name) && params.length == 0);
+                    if (relevant) candidates.add(method);
+                }
+                current = current.getSuperclass();
+            }
+
+            int installed = 0;
+            for (Method method : candidates) {
+                method.setAccessible(true);
+                final String methodName = method.getName();
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!TRACED_RESULTS.contains(param.thisObject)) return;
+                        Object value = null;
+                        try { value = param.getResult(); } catch (Throwable ignored) { }
+                        StringBuilder caller = new StringBuilder();
+                        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+                        int count = 0;
+                        for (StackTraceElement frame : frames) {
+                            String cls = frame.getClassName();
+                            if (cls.contains("xposed") || cls.contains("Xposed")) continue;
+                            if (count++ >= 12) break;
+                            if (caller.length() > 0) caller.append(" <- ");
+                            caller.append(cls).append(".").append(frame.getMethodName());
+                        }
+                        logI("[RESULT-GROUP-READ] method=" + methodName +
+                                ", index=" + (param.args != null && param.args.length > 0
+                                        ? String.valueOf(param.args[0]) : "-") +
+                                ", objectIdentity=" + System.identityHashCode(param.thisObject) +
+                                ", valueType=" + typeName(value) +
+                                ", value=[" + safeDescribe(value, 2200) + "]" +
+                                ", caller=[" + caller + "]");
+                    }
+                })) installed++;
+            }
+            logI("[RESULT-GROUP-READ] ailt hooks installed=" + installed +
+                    ", candidates=" + candidates.size());
+        } catch (Throwable t) {
+            logError("[RESULT-GROUP-READ] unable to hook ailt grouped result", t);
         }
     }
 
