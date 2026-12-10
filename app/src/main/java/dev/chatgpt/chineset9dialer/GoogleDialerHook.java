@@ -45,6 +45,7 @@ public final class GoogleDialerHook {
         installNameMatcherHook(classLoader);
         installPipelineTraceHooks(classLoader);
         installResultListAccessHooks(classLoader);
+        installResultTransformHook(classLoader);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -372,6 +373,60 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[RESULT-READ] unable to hook aipz list access", t);
         }
+    }
+
+
+    /**
+     * The result list is enumerated from tgd.apply (seen in RESULT-READ stacks).
+     * Trace that transformation to learn whether Google Dialer turns the list
+     * into an empty/filtered value before the UI adapter receives it.
+     */
+    private static void installResultTransformHook(ClassLoader classLoader) {
+        try {
+            Class<?> transformClass = Class.forName("tgd", false, classLoader);
+            int installed = 0;
+            for (Method method : transformClass.getDeclaredMethods()) {
+                if (!"apply".equals(method.getName()) ||
+                        method.getParameterTypes().length != 1) continue;
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        String trace = PIPELINE_TRACE.get();
+                        if (trace == null) return;
+                        Object input = param.args != null && param.args.length > 0
+                                ? param.args[0] : null;
+                        Object output = null;
+                        try { output = param.getResult(); } catch (Throwable ignored) { }
+                        String inputText = safeDescribe(input, 1800);
+                        String outputText = safeDescribe(output, 2400);
+                        logI("[RESULT-TRANSFORM] target=[" + trace +
+                                "], method=" + method.toGenericString() +
+                                ", inputType=" + typeName(input) +
+                                ", input=[" + inputText + "]" +
+                                ", outputType=" + typeName(output) +
+                                ", output=[" + outputText + "]");
+                    }
+                })) installed++;
+            }
+            logI("[RESULT-TRANSFORM] tgd.apply hooks installed=" + installed);
+        } catch (Throwable t) {
+            logError("[RESULT-TRANSFORM] unable to hook tgd.apply", t);
+        }
+    }
+
+    private static String safeDescribe(Object value, int maxLength) {
+        if (value == null) return "null";
+        String text;
+        try {
+            text = String.valueOf(value);
+        } catch (Throwable t) {
+            return "<toString threw " + t.getClass().getSimpleName() + ">";
+        }
+        if (text.length() > maxLength) {
+            return text.substring(0, maxLength) + "...<truncated>";
+        }
+        return text;
     }
 
     private static boolean hookOnce(Method method, XC_MethodHook callback) {
