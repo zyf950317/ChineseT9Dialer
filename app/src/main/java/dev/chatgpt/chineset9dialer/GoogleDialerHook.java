@@ -28,6 +28,7 @@ public final class GoogleDialerHook {
     // Set only while the exact target contact is passing through the matcher caller chain.
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
+    private static final ThreadLocal<String> RESULT_CONSUMER_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
@@ -47,6 +48,7 @@ public final class GoogleDialerHook {
         installPipelineTraceHooks(classLoader);
         installResultListAccessHooks(classLoader);
         installResultTransformHook(classLoader);
+        installResultConsumerHook(classLoader);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -366,10 +368,14 @@ public final class GoogleDialerHook {
                             // get() is called from inside tgd.apply while it enumerates aipz.
                             // Preserve a marker on this same thread until tgd.apply returns.
                             if (itemText.contains("王圳")) {
-                                RESULT_TRANSFORM_TRACE.set("王圳; listIdentity=" +
+                                String marker = "王圳; listIdentity=" +
                                         System.identityHashCode(param.thisObject) +
                                         "; index=" +
-                                        (param.args != null && param.args.length > 0 ? param.args[0] : "?"));
+                                        (param.args != null && param.args.length > 0 ? param.args[0] : "?");
+                                RESULT_TRANSFORM_TRACE.set(marker);
+                                if (TRACED_RESULTS.contains(param.thisObject)) {
+                                    RESULT_CONSUMER_TRACE.set(marker);
+                                }
                             }
                         } else {
                             logI("[RESULT-READ] size=" + param.getResult() +
@@ -439,6 +445,61 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[RESULT-TRANSFORM] unable to hook tgd.apply", t);
         }
+    }
+
+    /**
+     * xkx.aE(List, List, lvw) is the concrete consumer seen in the stack while
+     * it iterates the transformed aipz result list. Log its inputs and return
+     * value after the call, without changing either.
+     */
+    private static void installResultConsumerHook(ClassLoader classLoader) {
+        try {
+            Class<?> consumerClass = Class.forName("xkx", false, classLoader);
+            int installed = 0;
+            for (Method method : consumerClass.getDeclaredMethods()) {
+                if (!"aE".equals(method.getName()) ||
+                        method.getParameterTypes().length != 3) continue;
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        String trace = RESULT_CONSUMER_TRACE.get();
+                        if (trace == null) return;
+                        logI("[RESULT-CONSUMER] BEFORE target=[" + trace +
+                                "], method=" + method.toGenericString() +
+                                ", args=[" + describeArgs(param.args, 3200) + "]");
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        String trace = RESULT_CONSUMER_TRACE.get();
+                        if (trace == null) return;
+                        Object result = null;
+                        try { result = param.getResult(); } catch (Throwable ignored) { }
+                        logI("[RESULT-CONSUMER] AFTER target=[" + trace +
+                                "], method=" + method.toGenericString() +
+                                ", resultType=" + typeName(result) +
+                                ", result=[" + safeDescribe(result, 4200) + "]");
+                        RESULT_CONSUMER_TRACE.remove();
+                    }
+                })) installed++;
+            }
+            logI("[RESULT-CONSUMER] xkx.aE hooks installed=" + installed);
+        } catch (Throwable t) {
+            logError("[RESULT-CONSUMER] unable to hook xkx.aE", t);
+        }
+    }
+
+    private static String describeArgs(Object[] args, int maxLength) {
+        if (args == null) return "null";
+        StringBuilder out = new StringBuilder("[");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) out.append(", ");
+            out.append(i).append(":").append(safeDescribe(args[i], 900));
+            if (out.length() >= maxLength) break;
+        }
+        if (out.length() > maxLength) out.setLength(maxLength);
+        return out.append("]").toString();
     }
 
     private static String safeDescribe(Object value, int maxLength) {
