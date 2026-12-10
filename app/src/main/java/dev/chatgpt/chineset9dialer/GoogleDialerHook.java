@@ -410,11 +410,26 @@ public final class GoogleDialerHook {
                         try { output = param.getResult(); } catch (Throwable ignored) { }
                         String inputText = safeDescribe(input, 1800);
                         String outputText = safeDescribe(output, 2400);
+
+                        // Important: tgd.apply may create a NEW aipz list. The previous
+                        // diagnostic only tracked the list returned by ldn.apply, so
+                        // reads from this transformed output could go unnoticed.
+                        boolean trackedOutput = false;
+                        int outputIdentity = 0;
+                        if (output != null && "aipz".equals(typeName(output)) &&
+                                outputText.contains("王圳")) {
+                            TRACED_RESULTS.add(output);
+                            trackedOutput = true;
+                            outputIdentity = System.identityHashCode(output);
+                        }
+
                         logI("[RESULT-TRANSFORM] target=[" + trace +
                                 "], method=" + method.toGenericString() +
                                 ", inputType=" + typeName(input) +
                                 ", input=[" + inputText + "]" +
                                 ", outputType=" + typeName(output) +
+                                ", outputIdentity=" + outputIdentity +
+                                ", trackedOutput=" + trackedOutput +
                                 ", output=[" + outputText + "]");
                         RESULT_TRANSFORM_TRACE.remove();
                     }
