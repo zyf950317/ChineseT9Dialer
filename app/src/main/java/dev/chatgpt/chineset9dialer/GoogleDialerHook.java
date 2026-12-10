@@ -512,13 +512,20 @@ public final class GoogleDialerHook {
      * xkx.aE returns an ailt grouped-result object. Track reads from that exact
      * object to identify the adapter/list consumer after the grouping stage.
      */
+    private static void installGroupedResultAccessHooks(ClassLoad    /**
+     * xkx.aE is declared with interface return type ailt, but runtime logs show
+     * its concrete result is aipz. Hook the concrete implementation. Skip
+     * abstract inherited methods: Xposed rejects those and one rejection used
+     * to abort installation before any usable method was hooked.
+     */
     private static void installGroupedResultAccessHooks(ClassLoader classLoader) {
         try {
-            Class<?> groupedClass = Class.forName("ailt", false, classLoader);
+            Class<?> groupedClass = Class.forName("aipz", false, classLoader);
             Set<Method> candidates = new LinkedHashSet<>();
             Class<?> current = groupedClass;
             while (current != null && current != Object.class) {
                 for (Method method : current.getDeclaredMethods()) {
+                    if (Modifier.isAbstract(method.getModifiers())) continue;
                     String name = method.getName();
                     Class<?>[] params = method.getParameterTypes();
                     boolean relevant =
@@ -533,6 +540,7 @@ public final class GoogleDialerHook {
 
             int installed = 0;
             for (Method method : candidates) {
+                if (Modifier.isAbstract(method.getModifiers())) continue;
                 method.setAccessible(true);
                 final String methodName = method.getName();
                 if (hookOnce(method, new XC_MethodHook() {
@@ -547,7 +555,7 @@ public final class GoogleDialerHook {
                         for (StackTraceElement frame : frames) {
                             String cls = frame.getClassName();
                             if (cls.contains("xposed") || cls.contains("Xposed")) continue;
-                            if (count++ >= 12) break;
+                            if (count++ >= 14) break;
                             if (caller.length() > 0) caller.append(" <- ");
                             caller.append(cls).append(".").append(frame.getMethodName());
                         }
@@ -556,23 +564,19 @@ public final class GoogleDialerHook {
                                         ? String.valueOf(param.args[0]) : "-") +
                                 ", objectIdentity=" + System.identityHashCode(param.thisObject) +
                                 ", valueType=" + typeName(value) +
-                                ", value=[" + safeDescribe(value, 2200) + "]" +
+                                ", value=[" + safeDescribe(value, 2600) + "]" +
                                 ", caller=[" + caller + "]");
                     }
                 })) installed++;
             }
-            logI("[RESULT-GROUP-READ] ailt hooks installed=" + installed +
-                    ", candidates=" + candidates.size());
+            logI("[RESULT-GROUP-READ] aipz hooks installed=" + installed +
+                    ", candidates=" + candidates.size() +
+                    ", concreteClass=" + groupedClass.getName());
         } catch (Throwable t) {
-            logError("[RESULT-GROUP-READ] unable to hook ailt grouped result", t);
+            logError("[RESULT-GROUP-READ] unable to hook aipz concrete result", t);
         }
     }
-
-    private static String describeArgs(Object[] args, int maxLength) {
-        if (args == null) return "null";
-        StringBuilder out = new StringBuilder("[");
-        for (int i = 0; i < args.length; i++) {
-            if (i > 0) out.append(", ");
+append(", ");
             out.append(i).append(":").append(safeDescribe(args[i], 900));
             if (out.length() >= maxLength) break;
         }
