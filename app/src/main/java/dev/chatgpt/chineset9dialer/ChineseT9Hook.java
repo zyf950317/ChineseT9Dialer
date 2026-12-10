@@ -453,8 +453,12 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
             synchronized (PINYIN_DATA_LOCK) {
                 data = PINYIN_DATA;
                 if (data == null) {
+                    diag("POLY DATA INIT: cache empty; loading from targetPackage=" +
+                            targetContext.getClass().getName());
                     data = loadPinyinData(targetContext);
                     PINYIN_DATA = data;
+                    diag("POLY DATA INIT DONE: entries=" + data.size() +
+                            ", U+5355=" + java.util.Arrays.toString(data.get(0x5355)));
                 }
             }
         }
@@ -471,18 +475,27 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
     private static Map<Integer, String[]> loadPinyinData(Context targetContext) {
         Map<Integer, String[]> result = new HashMap<>();
+        int lineCount = 0;
+        int candidateCount = 0;
+        diag("POLY DATA LOAD BEGIN: modulePackage=" + MODULE_PACKAGE +
+                ", targetPackage=" + targetContext.getPackageName());
         try {
             Context moduleContext = targetContext.createPackageContext(
                     MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY);
+            diag("POLY DATA CONTEXT OK: package=" + moduleContext.getPackageName() +
+                    ", assets=" + moduleContext.getAssets().getClass().getName());
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     moduleContext.getAssets().open("pinyin-data.txt"),
                     StandardCharsets.UTF_8))) {
+                diag("POLY DATA ASSET OPEN OK: pinyin-data.txt");
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    lineCount++;
                     line = line.trim();
                     if (line.isEmpty() || line.startsWith("#") || !line.startsWith("U+")) {
                         continue;
                     }
+                    candidateCount++;
                     int colon = line.indexOf(':');
                     if (colon < 3) continue;
                     try {
@@ -504,10 +517,12 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                     }
                 }
             }
-            diag("Loaded bundled single-character pinyin data: " + result.size() +
-                    " entries; U+5355=" + java.util.Arrays.toString(result.get(0x5355)));
+            diag("POLY DATA LOAD COMPLETE: lines=" + lineCount +
+                    ", candidateRows=" + candidateCount + ", entries=" + result.size() +
+                    ", U+5355=" + java.util.Arrays.toString(result.get(0x5355)));
         } catch (Throwable t) {
-            diag("Unable to load pinyin-data.txt; ICU-only fallback active: " +
+            diag("POLY DATA LOAD ERROR: lines=" + lineCount +
+                    ", candidateRows=" + candidateCount + ", error=" +
                     Log.getStackTraceString(t));
         }
         return result;
