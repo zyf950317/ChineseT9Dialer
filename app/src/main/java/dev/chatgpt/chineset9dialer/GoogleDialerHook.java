@@ -27,6 +27,7 @@ public final class GoogleDialerHook {
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
     // Set only while the exact target contact is passing through the matcher caller chain.
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
+    private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
@@ -357,10 +358,19 @@ public final class GoogleDialerHook {
                         if (isGet) {
                             Object item = null;
                             try { item = param.getResult(); } catch (Throwable ignored) { }
+                            String itemText = String.valueOf(item);
                             logI("[RESULT-READ] get index=" +
                                     (param.args != null && param.args.length > 0 ? param.args[0] : "?") +
                                     ", listIdentity=" + System.identityHashCode(param.thisObject) +
-                                    ", item=[" + String.valueOf(item) + "], caller=[" + stack + "]");
+                                    ", item=[" + itemText + "], caller=[" + stack + "]");
+                            // get() is called from inside tgd.apply while it enumerates aipz.
+                            // Preserve a marker on this same thread until tgd.apply returns.
+                            if (itemText.contains("王圳")) {
+                                RESULT_TRANSFORM_TRACE.set("王圳; listIdentity=" +
+                                        System.identityHashCode(param.thisObject) +
+                                        "; index=" +
+                                        (param.args != null && param.args.length > 0 ? param.args[0] : "?"));
+                            }
                         } else {
                             logI("[RESULT-READ] size=" + param.getResult() +
                                     ", listIdentity=" + System.identityHashCode(param.thisObject) +
@@ -392,7 +402,7 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = PIPELINE_TRACE.get();
+                        String trace = RESULT_TRANSFORM_TRACE.get();
                         if (trace == null) return;
                         Object input = param.args != null && param.args.length > 0
                                 ? param.args[0] : null;
@@ -406,6 +416,7 @@ public final class GoogleDialerHook {
                                 ", input=[" + inputText + "]" +
                                 ", outputType=" + typeName(output) +
                                 ", output=[" + outputText + "]");
+                        RESULT_TRANSFORM_TRACE.remove();
                     }
                 })) installed++;
             }
