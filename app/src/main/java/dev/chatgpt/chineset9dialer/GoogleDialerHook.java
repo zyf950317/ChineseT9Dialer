@@ -147,6 +147,21 @@ public final class GoogleDialerHook {
                                     callNumber, failure);
                             return;
                         }
+                        // Temporary diagnostic trace for the exact prefixes reported by the user.
+                        // Log before the native-true early return so we can tell whether the
+                        // target contact reaches this matcher at all.
+                        if (param.args != null && param.args.length == 3 &&
+                                param.args[0] instanceof String &&
+                                param.args[1] instanceof String) {
+                            String traceQuery = (String) param.args[0];
+                            if ("9264".equals(traceQuery) || "9436".equals(traceQuery) ||
+                                    "942".equals(traceQuery)) {
+                                logI("[TRACE] query=[" + traceQuery + "], name=[" +
+                                        param.args[1] + "], thread=" +
+                                        Thread.currentThread().getName());
+                            }
+                        }
+
                         Object nativeObject = param.getResult();
                         if (!(nativeObject instanceof Boolean)) {
                             logI("[MATCHER] skipped non-boolean result, call=" + callNumber +
