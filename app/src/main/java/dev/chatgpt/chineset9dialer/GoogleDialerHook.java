@@ -23,6 +23,8 @@ public final class GoogleDialerHook {
     private static final int MAX_T9_VARIANTS = 64;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
+    // Set only while the exact target contact is passing through the matcher caller chain.
+    private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
 
     private GoogleDialerHook() { }
@@ -36,6 +38,7 @@ public final class GoogleDialerHook {
         }
         installNameIndexHook(classLoader);
         installNameMatcherHook(classLoader);
+        installPipelineTraceHooks(classLoader);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -160,22 +163,8 @@ public final class GoogleDialerHook {
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
                                         traceName + "], thread=" +
                                         Thread.currentThread().getName());
-                                if (traceName.startsWith("王圳")) {
-                                    StringBuilder stack = new StringBuilder();
-                                    StackTraceElement[] frames = Thread.currentThread().getStackTrace();
-                                    for (int i = 0; i < frames.length && i < 24; i++) {
-                                        StackTraceElement frame = frames[i];
-                                        String className = frame.getClassName();
-                                        if (className.startsWith("java.lang.Thread") ||
-                                                className.startsWith("de.robv.android.xposed.")) {
-                                            continue;
-                                        }
-                                        if (stack.length() > 0) stack.append(" <- ");
-                                        stack.append(className).append(".")
-                                                .append(frame.getMethodName());
-                                    }
-                                    logI("[TRACE-STACK] query=[" + traceQuery +
-                                            "], callerChain=[" + stack + "]");
+                                if (traceName.contains("王圳")) {
+                                    PIPELINE_TRACE.set(traceQuery + " | " + traceName);
                                 }
                             }
                         }
@@ -245,6 +234,68 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[MATCHER] hook installation failed for " + MATCHER_CLASS +
                     ".f(String, String, Context): boolean", t);
+        }
+    }
+
+    /**
+     * Trace the methods seen immediately above tkx.f() in the captured Google Dialer
+     * call stack. This does not alter arguments or return values; it only records the
+     * results as the call unwinds, and only after the target contact has reached tkx.f().
+     */
+    private static void installPipelineTraceHooks(ClassLoader classLoader) {
+        String[][] targets = {
+                {"ldn", "apply"},
+                {"ahwv", "apply"},
+                {"ajge", "d"},
+                {"ajgf", "run"},
+                {"abwm", "run"},
+                {"aizr", "run"},
+                {"abbg", "run"},
+                {"gtt", "run"},
+                {"abxq", "run"}
+        };
+        for (String[] target : targets) {
+            try {
+                Class<?> clazz = Class.forName(target[0], false, classLoader);
+                int installed = 0;
+                for (Method method : clazz.getDeclaredMethods()) {
+                    if (!method.getName().equals(target[1])) continue;
+                    method.setAccessible(true);
+                    boolean added = hookOnce(method, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            String trace = PIPELINE_TRACE.get();
+                            if (trace == null) return;
+                            Object result = null;
+                            try {
+                                result = param.getResult();
+                            } catch (Throwable ignored) { }
+                            String resultText;
+                            try {
+                                resultText = result == null ? "null" : String.valueOf(result);
+                            } catch (Throwable t) {
+                                resultText = "<toString threw " + t.getClass().getSimpleName() + ">";
+                            }
+                            if (resultText.length() > 240) {
+                                resultText = resultText.substring(0, 240) + "...";
+                            }
+                            logI("[PIPE] target=[" + trace + "], frame=" +
+                                    target[0] + "." + target[1] +
+                                    ", resultType=" + typeName(result) +
+                                    ", result=[" + resultText + "]");
+                            if ("abxq".equals(target[0]) && "run".equals(target[1])) {
+                                PIPELINE_TRACE.remove();
+                            }
+                        }
+                    });
+                    if (added) installed++;
+                }
+                logI("[PIPE] " + target[0] + "." + target[1] +
+                        " hooks installed=" + installed);
+            } catch (Throwable t) {
+                logError("[PIPE] caller hook unavailable: " +
+                        target[0] + "." + target[1], t);
+            }
         }
     }
 
