@@ -276,12 +276,20 @@ public final class GoogleDialerHook {
                             } catch (Throwable t) {
                                 resultText = "<toString threw " + t.getClass().getSimpleName() + ">";
                             }
-                            if (resultText.length() > 240) {
-                                resultText = resultText.substring(0, 240) + "...";
+                            if (resultText.length() > 3600) {
+                                resultText = resultText.substring(0, 3600) + "...<truncated>";
                             }
+                            String resultSize = "";
+                            try {
+                                if (result instanceof java.util.Collection) {
+                                    resultSize = ", resultSize=" + ((java.util.Collection<?>) result).size();
+                                } else if (result != null && result.getClass().isArray()) {
+                                    resultSize = ", resultSize=" + java.lang.reflect.Array.getLength(result);
+                                }
+                            } catch (Throwable ignored) { }
                             logI("[PIPE] target=[" + trace + "], frame=" +
                                     target[0] + "." + target[1] +
-                                    ", resultType=" + typeName(result) +
+                                    ", resultType=" + typeName(result) + resultSize +
                                     ", result=[" + resultText + "]");
                             if ("abxq".equals(target[0]) && "run".equals(target[1])) {
                                 PIPELINE_TRACE.remove();
