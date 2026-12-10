@@ -6,6 +6,8 @@ import android.util.Log;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +28,9 @@ public final class GoogleDialerHook {
     // Set only while the exact target contact is passing through the matcher caller chain.
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
+    // Keep exact result-list identities so we can see whether the UI-side code reads them.
+    private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
+            Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>()));
 
     private GoogleDialerHook() { }
 
@@ -39,6 +44,7 @@ public final class GoogleDialerHook {
         installNameIndexHook(classLoader);
         installNameMatcherHook(classLoader);
         installPipelineTraceHooks(classLoader);
+        installResultListAccessHooks(classLoader);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -291,6 +297,13 @@ public final class GoogleDialerHook {
                                     target[0] + "." + target[1] +
                                     ", resultType=" + typeName(result) + resultSize +
                                     ", result=[" + resultText + "]");
+                            if ("aipz".equals(typeName(result)) &&
+                                    resultText.contains("王圳")) {
+                                TRACED_RESULTS.add(result);
+                                logI("[RESULT-LIST] captured identity=" +
+                                        System.identityHashCode(result) +
+                                        ", source=" + target[0] + "." + target[1]);
+                            }
                             if ("abxq".equals(target[0]) && "run".equals(target[1])) {
                                 PIPELINE_TRACE.remove();
                             }
@@ -304,6 +317,60 @@ public final class GoogleDialerHook {
                 logError("[PIPE] caller hook unavailable: " +
                         target[0] + "." + target[1], t);
             }
+        }
+    }
+
+
+    /**
+     * aipz is the immutable list returned by the Google Dialer search pipeline.
+     * Observe reads from the exact instance that contains 王圳 to identify the
+     * adapter/consumer that receives and enumerates the matching contacts.
+     */
+    private static void installResultListAccessHooks(ClassLoader classLoader) {
+        try {
+            Class<?> listClass = Class.forName("aipz", false, classLoader);
+            int installed = 0;
+            for (Method method : listClass.getDeclaredMethods()) {
+                final String methodName = method.getName();
+                final boolean isGet = "get".equals(methodName) &&
+                        method.getParameterTypes().length == 1 &&
+                        method.getParameterTypes()[0] == int.class;
+                final boolean isSize = "size".equals(methodName) &&
+                        method.getParameterTypes().length == 0;
+                if (!isGet && !isSize) continue;
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!TRACED_RESULTS.contains(param.thisObject)) return;
+                        StringBuilder stack = new StringBuilder();
+                        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+                        int written = 0;
+                        for (StackTraceElement frame : frames) {
+                            String cls = frame.getClassName();
+                            if (cls.contains("xposed") || cls.contains("Xposed")) continue;
+                            if (written++ >= 10) break;
+                            if (stack.length() > 0) stack.append(" <- ");
+                            stack.append(cls).append(".").append(frame.getMethodName());
+                        }
+                        if (isGet) {
+                            Object item = null;
+                            try { item = param.getResult(); } catch (Throwable ignored) { }
+                            logI("[RESULT-READ] get index=" +
+                                    (param.args != null && param.args.length > 0 ? param.args[0] : "?") +
+                                    ", listIdentity=" + System.identityHashCode(param.thisObject) +
+                                    ", item=[" + String.valueOf(item) + "], caller=[" + stack + "]");
+                        } else {
+                            logI("[RESULT-READ] size=" + param.getResult() +
+                                    ", listIdentity=" + System.identityHashCode(param.thisObject) +
+                                    ", caller=[" + stack + "]");
+                        }
+                    }
+                })) installed++;
+            }
+            logI("[RESULT-READ] aipz access hooks installed=" + installed);
+        } catch (Throwable t) {
+            logError("[RESULT-READ] unable to hook aipz list access", t);
         }
     }
 
