@@ -454,6 +454,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                 data = PINYIN_DATA;
                 if (data == null) {
                     diag("POLY DATA INIT: cache empty; loading from targetPackage=" +
+                            targetContext.getPackageName() + ", contextClass=" +
                             targetContext.getClass().getName());
                     data = loadPinyinData(targetContext);
                     PINYIN_DATA = data;
