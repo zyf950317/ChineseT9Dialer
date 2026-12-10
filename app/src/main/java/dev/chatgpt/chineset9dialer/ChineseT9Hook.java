@@ -448,6 +448,7 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
     private static String[] getBundledReadings(int codePoint, Context targetContext) {
         Map<Integer, String[]> data = PINYIN_DATA;
+        boolean wasCached = data != null;
         if (data == null) {
             synchronized (PINYIN_DATA_LOCK) {
                 data = PINYIN_DATA;
@@ -457,7 +458,15 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                 }
             }
         }
-        return data.get(codePoint);
+        String[] readings = data.get(codePoint);
+        // Keep this focused diagnostic for the known polyphonic test character.
+        if (codePoint == 0x5355) {
+            diag("POLY DATA LOOKUP: U+5355 cacheBefore=" + wasCached +
+                    ", entries=" + data.size() + ", found=" + (readings != null) +
+                    ", readings=" + java.util.Arrays.toString(readings) +
+                    ", targetPackage=" + targetContext.getPackageName());
+        }
+        return readings;
     }
 
     private static Map<Integer, String[]> loadPinyinData(Context targetContext) {
@@ -495,9 +504,11 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                     }
                 }
             }
-            diag("Loaded bundled single-character pinyin data: " + result.size() + " entries");
+            diag("Loaded bundled single-character pinyin data: " + result.size() +
+                    " entries; U+5355=" + java.util.Arrays.toString(result.get(0x5355)));
         } catch (Throwable t) {
-            diag("Unable to load bundled pinyin-data.txt; ICU-only fallback active: " + t);
+            diag("Unable to load pinyin-data.txt; ICU-only fallback active: " +
+                    Log.getStackTraceString(t));
         }
         return result;
     }
@@ -922,6 +933,11 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
 
     private static void addPolyphonicPinyinVariants(
             String name, Set<String> output, Context context) {
+        boolean tracePolyphonic = name.contains("单");
+        if (tracePolyphonic) {
+            diag("POLY TRACE BEGIN: name=[" + name + "], context=" +
+                    context.getClass().getName() + ", package=" + context.getPackageName());
+        }
         ArrayList<String[]> options = new ArrayList<>();
         for (int offset = 0; offset < name.length();) {
             int codePoint = name.codePointAt(offset);
@@ -930,12 +946,23 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                 continue;
             }
             String[] readings = getPinyinOptions(codePoint, context);
+            if (tracePolyphonic) {
+                diag("POLY TRACE CHAR: U+" + Integer.toHexString(codePoint).toUpperCase(Locale.ROOT) +
+                        " char=[" + new String(Character.toChars(codePoint)) +
+                        "] options=" + java.util.Arrays.toString(readings));
+            }
             if (readings == null || readings.length == 0) continue;
             options.add(readings);
         }
-        if (options.isEmpty()) return;
+        if (options.isEmpty()) {
+            if (tracePolyphonic) diag("POLY TRACE END: no character options; output=" + output);
+            return;
+        }
         int[] attempts = new int[]{0};
         addPolyphonicVariantsRecursive(options, 0, new ArrayList<String>(), output, attempts);
+        if (tracePolyphonic) {
+            diag("POLY TRACE END: attempts=" + attempts[0] + ", output=" + output);
+        }
     }
 
     private static void addPolyphonicVariantsRecursive(
