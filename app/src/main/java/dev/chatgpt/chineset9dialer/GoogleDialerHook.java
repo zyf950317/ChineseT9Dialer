@@ -156,9 +156,27 @@ public final class GoogleDialerHook {
                             String traceQuery = (String) param.args[0];
                             if ("9264".equals(traceQuery) || "9436".equals(traceQuery) ||
                                     "942".equals(traceQuery)) {
+                                String traceName = (String) param.args[1];
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
-                                        param.args[1] + "], thread=" +
+                                        traceName + "], thread=" +
                                         Thread.currentThread().getName());
+                                if (traceName.startsWith("王圳")) {
+                                    StringBuilder stack = new StringBuilder();
+                                    StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+                                    for (int i = 0; i < frames.length && i < 24; i++) {
+                                        StackTraceElement frame = frames[i];
+                                        String className = frame.getClassName();
+                                        if (className.startsWith("java.lang.Thread") ||
+                                                className.startsWith("de.robv.android.xposed.")) {
+                                            continue;
+                                        }
+                                        if (stack.length() > 0) stack.append(" <- ");
+                                        stack.append(className).append(".")
+                                                .append(frame.getMethodName());
+                                    }
+                                    logI("[TRACE-STACK] query=[" + traceQuery +
+                                            "], callerChain=[" + stack + "]");
+                                }
                             }
                         }
 
