@@ -4,6 +4,7 @@ import android.content.Context;
 import android.util.Log;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -214,7 +216,8 @@ public final class GoogleDialerHook {
                         DIALPAD_AGGREGATION_TRACE.set(query == null ? "<unknown>" : query);
                         logI("[RESULT-AGGREGATOR] BEFORE identity=" +
                                 System.identityHashCode(param.thisObject) +
-                                ", query=[" + query + "]");
+                                ", query=[" + query + "], fields=[" +
+                                describeAggregatorFields(param.thisObject) + "]");
                     }
 
                     @Override
@@ -224,7 +227,9 @@ public final class GoogleDialerHook {
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         logI("[RESULT-AGGREGATOR] AFTER identity=" +
                                 System.identityHashCode(param.thisObject) +
-                                ", resultType=" + typeName(result) +
+                                ", query=[" + DIALPAD_RESULT_AGGREGATOR_QUERIES.get(param.thisObject) +
+                                "], fields=[" + describeAggregatorFields(param.thisObject) +
+                                "], resultType=" + typeName(result) +
                                 ", result=[" + safeDescribe(result, 5000) + "]");
                         DIALPAD_AGGREGATION_TRACE.remove();
                     }
@@ -269,6 +274,62 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[RESULT-AGGREGATOR] unable to install final result hooks", t);
         }
+    }
+
+    /**
+     * Diagnostic-only snapshot of tlc's captured inputs. Future.get() is called
+     * strictly after isDone()==true, so this hook never waits for background work.
+     */
+    private static String describeAggregatorFields(Object target) {
+        if (target == null) return "<null>";
+        StringBuilder out = new StringBuilder();
+        Class<?> type = target.getClass();
+        int count = 0;
+        while (type != null && type != Object.class && count < 40) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.isSynthetic()) continue;
+                if (out.length() > 0) out.append(", ");
+                if (out.length() > 9000) return out.append("…").toString();
+                out.append(field.getName()).append(":").append(field.getType().getSimpleName()).append("=");
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(target);
+                    out.append(describeAggregatorFieldValue(value));
+                } catch (Throwable t) {
+                    out.append("<read-error:").append(t.getClass().getSimpleName()).append(">");
+                }
+            }
+            type = type.getSuperclass();
+            count++;
+        }
+        return out.toString();
+    }
+
+    private static String describeAggregatorFieldValue(Object value) {
+        if (value == null) return "null";
+        if (value instanceof Future<?>) {
+            Future<?> future = (Future<?>) value;
+            boolean done;
+            boolean cancelled;
+            try { done = future.isDone(); } catch (Throwable t) { done = false; }
+            try { cancelled = future.isCancelled(); } catch (Throwable t) { cancelled = false; }
+            StringBuilder out = new StringBuilder("Future{")
+                    .append("identity=").append(System.identityHashCode(value))
+                    .append(",done=").append(done)
+                    .append(",cancelled=").append(cancelled);
+            if (done && !cancelled) {
+                try {
+                    Object resolved = future.get(); // non-blocking because isDone() was true
+                    out.append(",valueType=").append(typeName(resolved))
+                            .append(",value=").append(safeDescribe(resolved, 1800));
+                } catch (Throwable t) {
+                    out.append(",getError=").append(t.getClass().getSimpleName());
+                    if (t.getCause() != null) out.append(":").append(t.getCause().getClass().getSimpleName());
+                }
+            }
+            return out.append("}").toString();
+        }
+        return typeName(value) + "#" + System.identityHashCode(value) + "=" + safeDescribe(value, 1000);
     }
 
     private static boolean hookConstructorOnce(Constructor<?> constructor,
