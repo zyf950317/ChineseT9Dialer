@@ -441,6 +441,11 @@ public final class GoogleDialerHook {
                                                 ", columns=" + java.util.Arrays.toString(cursor.getColumnNames()) +
                                                 ", position=" + cursor.getPosition() +
                                                 ", isClosed=" + cursor.isClosed();
+                                        String request = describeDeclaredFields(param.thisObject, 5000);
+                                        if (request.contains("content://com.android.contacts/data/phones") &&
+                                                request.contains("contact_id IN")) {
+                                            cursorInfo += ", rows=" + describePhoneCursorRows(cursor, 12);
+                                        }
                                     } catch (Throwable t) {
                                         cursorInfo = "cursor-inspection-error=" + t.getClass().getSimpleName() +
                                                 ":" + t.getMessage();
@@ -1188,7 +1193,7 @@ public final class GoogleDialerHook {
                 field.setAccessible(true);
                 Object value = field.get(target);
                 out.append("; ").append(field.getName()).append("=")
-                        .append(safeDescribe(value, 900));
+                        .append(describeFieldValue(value, 900));
             } catch (Throwable t) {
                 out.append("; ").append(field.getName()).append("=<")
                         .append(t.getClass().getSimpleName()).append(">");
@@ -1197,6 +1202,62 @@ public final class GoogleDialerHook {
         }
         if (out.length() > maxLength) out.setLength(maxLength);
         return out.toString();
+    }
+
+
+    private static String describeFieldValue(Object value, int maxLength) {
+        if (value == null) return "null";
+        Class<?> type = value.getClass();
+        if (!type.isArray()) return safeDescribe(value, maxLength);
+        int length = java.lang.reflect.Array.getLength(value);
+        StringBuilder out = new StringBuilder("[");
+        for (int i = 0; i < length; i++) {
+            if (i > 0) out.append(", ");
+            out.append(safeDescribe(java.lang.reflect.Array.get(value, i), 180));
+            if (out.length() >= maxLength) break;
+        }
+        if (out.length() > maxLength) out.setLength(maxLength);
+        return out.append("]").toString();
+    }
+
+    private static String describePhoneCursorRows(Cursor cursor, int limit) {
+        int oldPosition = -1;
+        try {
+            oldPosition = cursor.getPosition();
+            String[] wanted = {"display_name", "contact_id", "data1"};
+            int[] indexes = new int[wanted.length];
+            for (int i = 0; i < wanted.length; i++) {
+                indexes[i] = cursor.getColumnIndex(wanted[i]);
+            }
+            StringBuilder out = new StringBuilder("[");
+            int count = Math.min(cursor.getCount(), limit);
+            for (int row = 0; row < count; row++) {
+                if (!cursor.moveToPosition(row)) continue;
+                if (row > 0) out.append(", ");
+                out.append("{");
+                for (int col = 0; col < wanted.length; col++) {
+                    if (col > 0) out.append(", ");
+                    out.append(wanted[col]).append("=");
+                    int index = indexes[col];
+                    if (index < 0 || cursor.isNull(index)) {
+                        out.append("null");
+                    } else {
+                        String value = cursor.getString(index);
+                        if ("data1".equals(wanted[col]) && value != null) {
+                            value = value.length() <= 4 ? "****" : "****" + value.substring(value.length() - 4);
+                        }
+                        out.append(value);
+                    }
+                }
+                out.append("}");
+            }
+            if (cursor.getCount() > limit) out.append(", ...+").append(cursor.getCount() - limit);
+            return out.append("]").toString();
+        } catch (Throwable t) {
+            return "<row-dump-error:" + t.getClass().getSimpleName() + ">";
+        } finally {
+            try { cursor.moveToPosition(oldPosition); } catch (Throwable ignored) { }
+        }
     }
 
     private static String safeDescribe(Object value, int maxLength) {
