@@ -56,6 +56,9 @@ public final class GoogleDialerHook {
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>()));
+    // Dump callback/receiver argument classes once; afnz itself only owns a cancellation signal.
+    private static final Set<Class<?>> CONTACT_QUERY_ARGUMENT_SHAPES =
+            Collections.synchronizedSet(new LinkedHashSet<Class<?>>());
 
     private GoogleDialerHook() { }
 
@@ -365,6 +368,20 @@ public final class GoogleDialerHook {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (!isContactQueryTask(param.thisObject)) return;
+                        if (param.args != null) {
+                            for (int i = 0; i < param.args.length; i++) {
+                                Object argument = param.args[i];
+                                if (argument == null || !CONTACT_QUERY_ARGUMENT_SHAPES.add(argument.getClass())) continue;
+                                Class<?> argumentClass = argument.getClass();
+                                StringBuilder shape = new StringBuilder("class=").append(argumentClass.getName());
+                                for (Field field : argumentClass.getDeclaredFields()) {
+                                    shape.append(";field=").append(field.getType().getSimpleName())
+                                            .append(" ").append(field.getName());
+                                }
+                                shape.append(";methods=").append(describeTypeMethods(argumentClass));
+                                logI("[CONTACT-QUERY] arg-shape index=" + i + ", " + shape);
+                            }
+                        }
                         logI("[CONTACT-QUERY] BEFORE method=" + method.toGenericString() +
                                 ", thread=" + Thread.currentThread().getId() +
                                 ", task=" + safeDescribe(param.thisObject, 2200) +
