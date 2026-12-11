@@ -298,16 +298,31 @@ public final class GoogleDialerHook {
                                     resultSize = ", resultSize=" + java.lang.reflect.Array.getLength(result);
                                 }
                             } catch (Throwable ignored) { }
+                            String resultType = typeName(result);
                             logI("[PIPE] target=[" + trace + "], frame=" +
                                     target[0] + "." + target[1] +
-                                    ", resultType=" + typeName(result) + resultSize +
+                                    ", resultType=" + resultType + resultSize +
                                     ", result=[" + resultText + "]");
-                            if ("aipz".equals(typeName(result)) &&
+
+                            // Focused diagnostics for the real result path. Include the
+                            // exact obfuscated method signature and arguments so a false
+                            // Boolean or a converted result can be attributed to its caller.
+                            if ("aipz".equals(resultType) || "aiqe".equals(resultType) ||
+                                    (result instanceof Boolean && !((Boolean) result))) {
+                                logI("[PIPE-DETAIL] target=[" + trace +
+                                        "], method=" + method.toGenericString() +
+                                        ", args=[" + describeArgs(param.args, 2200) +
+                                        "], resultType=" + resultType +
+                                        ", result=[" + resultText + "]");
+                            }
+
+                            if ("aipz".equals(resultType) &&
                                     resultText.contains("王圳")) {
-                                TRACED_RESULTS.add(result);
-                                logI("[RESULT-LIST] captured identity=" +
-                                        System.identityHashCode(result) +
-                                        ", source=" + target[0] + "." + target[1]);
+                                boolean newlyTracked = TRACED_RESULTS.add(result);
+                                logI("[RESULT-LIST-V2] captured=" + newlyTracked +
+                                        ", identity=" + System.identityHashCode(result) +
+                                        ", source=" + target[0] + "." + target[1] +
+                                        ", size=" + resultSize);
                             }
                             if ("abxq".equals(target[0]) && "run".equals(target[1])) {
                                 PIPELINE_TRACE.remove();
