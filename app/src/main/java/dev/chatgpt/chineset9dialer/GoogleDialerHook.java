@@ -307,27 +307,27 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        String query = TLF_INSTANCE_QUERIES.get(param.thisObject);
-                        if (query == null) return;
-                        logI("[TLF-CALL] BEFORE query=[" + query + "], thread=" +
-                                Thread.currentThread().getId() + ", method=" +
-                                method.toGenericString() + ", this=" +
+                        // tlf instances are reused by overlapping dialpad searches. Do not
+                        // attach a query label by identity: it can silently label 9264 as 926.
+                        logI("[TLF-CALL] BEFORE thread=" + Thread.currentThread().getId() +
+                                ", method=" + method.toGenericString() + ", this=" +
                                 System.identityHashCode(param.thisObject) +
-                                ", args=[" + describeArgs(param.args, 2600) + "]");
+                                ", args=[" + describeArgs(param.args, 4200) + "]");
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String query = TLF_INSTANCE_QUERIES.get(param.thisObject);
-                        if (query == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         Throwable error = null;
                         try { error = param.getThrowable(); } catch (Throwable ignored) { }
-                        logI("[TLF-CALL] AFTER query=[" + query + "], thread=" +
-                                Thread.currentThread().getId() + ", method=" +
-                                method.getName() + ", resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 3600) + "]" +
+                        logI("[TLF-CALL] AFTER thread=" + Thread.currentThread().getId() +
+                                ", method=" + method.getName() + ", this=" +
+                                System.identityHashCode(param.thisObject) +
+                                ", resultType=" + typeName(result) +
+                                ", result=[" + safeDescribe(result, 4800) + "]" +
+                                (result == null ? "" : ", resultMethods=[" +
+                                        describeTypeMethods(result.getClass()) + "]") +
                                 (error == null ? "" : ", error=" + error.getClass().getName() +
                                         ":" + error.getMessage()));
                     }
@@ -335,8 +335,44 @@ public final class GoogleDialerHook {
             }
             logI("[TLF-CALL] hooks installed=" + installed + ", class=" +
                     tlfClass.getName());
+
+            // The d(List) future chain exposes this database task in its toString().
+            // Trace its execution to determine whether the account-type filter drops IDs.
+            Class<?> queryTaskClass = Class.forName("afnz", false, classLoader);
+            int taskHooks = 0;
+            for (Method method : queryTaskClass.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.getParameterTypes().length != 0)
+                    continue;
+                String name = method.getName();
+                if (!("call".equals(name) || "run".equals(name) || "get".equals(name))) continue;
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        String object = safeDescribe(param.thisObject, 1800);
+                        if (!object.contains("contact_id") && !object.contains("SELECT")) return;
+                        logI("[CONTACT-QUERY] BEFORE method=" + method.toGenericString() +
+                                ", task=" + object);
+                    }
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        String object = safeDescribe(param.thisObject, 1800);
+                        if (!object.contains("contact_id") && !object.contains("SELECT")) return;
+                        Object result = null;
+                        try { result = param.getResult(); } catch (Throwable ignored) { }
+                        Throwable error = null;
+                        try { error = param.getThrowable(); } catch (Throwable ignored) { }
+                        logI("[CONTACT-QUERY] AFTER method=" + method.getName() +
+                                ", resultType=" + typeName(result) + ", result=[" +
+                                safeDescribe(result, 3000) + "]" +
+                                (error == null ? "" : ", error=" + error));
+                    }
+                })) taskHooks++;
+            }
+            logI("[CONTACT-QUERY] hooks installed=" + taskHooks + ", class=" +
+                    queryTaskClass.getName());
         } catch (Throwable t) {
-            logError("[TLF-CALL] unable to install tlf method hooks", t);
+            logError("[TLF-CALL] unable to install tlf/query task hooks", t);
         }
     }
 
