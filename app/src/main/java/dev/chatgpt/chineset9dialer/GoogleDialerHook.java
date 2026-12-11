@@ -25,10 +25,11 @@ public final class GoogleDialerHook {
     private static final int MAX_T9_VARIANTS = 64;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
-    // Set only while the exact target contact is passing through the matcher caller chain.
-    private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
-    private static final ThreadLocal<Long> PIPELINE_TRACE_AT = new ThreadLocal<>();
-    private static final long PIPELINE_TRACE_TTL_MS = 10_000L;
+    // Search work may cross executor threads. A ThreadLocal loses the trace at that
+    // boundary, so diagnostics use a short-lived process-wide marker instead.
+    private static volatile String PIPELINE_TRACE;
+    private static volatile long PIPELINE_TRACE_AT;
+    private static final long PIPELINE_TRACE_TTL_MS = 15_000L;
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_CONSUMER_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
@@ -177,8 +178,8 @@ public final class GoogleDialerHook {
                                         traceName + "], thread=" +
                                         Thread.currentThread().getName());
                                 if (traceName.contains("王圳")) {
-                                    PIPELINE_TRACE.set(traceQuery + " | " + traceName);
-                                    PIPELINE_TRACE_AT.set(System.currentTimeMillis());
+                                    PIPELINE_TRACE = traceQuery + " | " + traceName;
+                                    PIPELINE_TRACE_AT = System.currentTimeMillis();
                                 }
                             }
                         }
@@ -278,17 +279,8 @@ public final class GoogleDialerHook {
                     boolean added = hookOnce(method, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            String trace = PIPELINE_TRACE.get();
+                            String trace = activePipelineTrace();
                             if (trace == null) return;
-                            Long traceAt = PIPELINE_TRACE_AT.get();
-                            if (traceAt == null ||
-                                    System.currentTimeMillis() - traceAt > PIPELINE_TRACE_TTL_MS) {
-                                // Thread-pool threads are reused. Do not let a previous
-                                // search label unrelated scheduled/background work.
-                                PIPELINE_TRACE.remove();
-                                PIPELINE_TRACE_AT.remove();
-                                return;
-                            }
                             Object result = null;
                             try {
                                 result = param.getResult();
@@ -335,10 +327,6 @@ public final class GoogleDialerHook {
                                         ", identity=" + System.identityHashCode(result) +
                                         ", source=" + target[0] + "." + target[1] +
                                         ", size=" + resultSize);
-                            }
-                            if ("abxq".equals(target[0]) && "run".equals(target[1])) {
-                                PIPELINE_TRACE.remove();
-                                PIPELINE_TRACE_AT.remove();
                             }
                         }
                     });
@@ -437,7 +425,9 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_TRANSFORM_TRACE.get();
+                        // Do not depend on the list iterator and transform running on
+                        // the same thread as aipz.get(). The active search marker is global.
+                        String trace = activePipelineTrace();
                         if (trace == null) return;
                         Object input = param.args != null && param.args.length > 0
                                 ? param.args[0] : null;
@@ -466,7 +456,6 @@ public final class GoogleDialerHook {
                                 ", outputIdentity=" + outputIdentity +
                                 ", trackedOutput=" + trackedOutput +
                                 ", output=[" + outputText + "]");
-                        RESULT_TRANSFORM_TRACE.remove();
                     }
                 })) installed++;
             }
@@ -492,7 +481,7 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_CONSUMER_TRACE.get();
+                        String trace = activePipelineTrace();
                         if (trace == null) return;
                         StringBuilder caller = new StringBuilder();
                         StackTraceElement[] frames = Thread.currentThread().getStackTrace();
@@ -512,7 +501,7 @@ public final class GoogleDialerHook {
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_CONSUMER_TRACE.get();
+                        String trace = activePipelineTrace();
                         if (trace == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
@@ -531,7 +520,6 @@ public final class GoogleDialerHook {
                                 ", resultIdentity=" + (result == null ? 0 : System.identityHashCode(result)) +
                                 ", trackedGroupedResult=" + tracked +
                                 ", result=[" + resultText + "]");
-                        RESULT_CONSUMER_TRACE.remove();
                     }
                 })) installed++;
             }
@@ -604,6 +592,22 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[RESULT-GROUP-READ] unable to hook aipz concrete result", t);
         }
+    }
+
+    private static String activePipelineTrace() {
+        String trace = PIPELINE_TRACE;
+        long startedAt = PIPELINE_TRACE_AT;
+        if (trace == null) return null;
+        if (startedAt <= 0L || System.currentTimeMillis() - startedAt > PIPELINE_TRACE_TTL_MS) {
+            // Clear only the marker instance we inspected; a newer search may have
+            // replaced it concurrently.
+            if (PIPELINE_TRACE == trace && PIPELINE_TRACE_AT == startedAt) {
+                PIPELINE_TRACE = null;
+                PIPELINE_TRACE_AT = 0L;
+            }
+            return null;
+        }
+        return trace;
     }
 
     private static String describeArgs(Object[] args, int maxLength) {
