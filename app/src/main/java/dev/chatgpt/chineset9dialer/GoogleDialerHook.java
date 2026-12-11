@@ -285,9 +285,12 @@ public final class GoogleDialerHook {
         StringBuilder out = new StringBuilder();
         Class<?> type = target.getClass();
         int count = 0;
+        int fieldCount = 0;
+        out.append("class=").append(type.getName());
         while (type != null && type != Object.class && count < 40) {
             for (Field field : type.getDeclaredFields()) {
-                if (Modifier.isStatic(field.getModifiers()) || field.isSynthetic()) continue;
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                fieldCount++;
                 if (out.length() > 0) out.append(", ");
                 if (out.length() > 9000) return out.append("…").toString();
                 out.append(field.getName()).append(":").append(field.getType().getSimpleName()).append("=");
@@ -302,6 +305,7 @@ public final class GoogleDialerHook {
             type = type.getSuperclass();
             count++;
         }
+        if (fieldCount == 0) out.append(", <no instance fields in class hierarchy>");
         return out.toString();
     }
 
