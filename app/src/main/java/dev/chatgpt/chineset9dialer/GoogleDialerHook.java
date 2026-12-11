@@ -27,6 +27,8 @@ public final class GoogleDialerHook {
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
     // Set only while the exact target contact is passing through the matcher caller chain.
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
+    private static final ThreadLocal<Long> PIPELINE_TRACE_AT = new ThreadLocal<>();
+    private static final long PIPELINE_TRACE_TTL_MS = 10_000L;
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_CONSUMER_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
@@ -176,6 +178,7 @@ public final class GoogleDialerHook {
                                         Thread.currentThread().getName());
                                 if (traceName.contains("王圳")) {
                                     PIPELINE_TRACE.set(traceQuery + " | " + traceName);
+                                    PIPELINE_TRACE_AT.set(System.currentTimeMillis());
                                 }
                             }
                         }
@@ -277,6 +280,15 @@ public final class GoogleDialerHook {
                         protected void afterHookedMethod(MethodHookParam param) {
                             String trace = PIPELINE_TRACE.get();
                             if (trace == null) return;
+                            Long traceAt = PIPELINE_TRACE_AT.get();
+                            if (traceAt == null ||
+                                    System.currentTimeMillis() - traceAt > PIPELINE_TRACE_TTL_MS) {
+                                // Thread-pool threads are reused. Do not let a previous
+                                // search label unrelated scheduled/background work.
+                                PIPELINE_TRACE.remove();
+                                PIPELINE_TRACE_AT.remove();
+                                return;
+                            }
                             Object result = null;
                             try {
                                 result = param.getResult();
@@ -326,6 +338,7 @@ public final class GoogleDialerHook {
                             }
                             if ("abxq".equals(target[0]) && "run".equals(target[1])) {
                                 PIPELINE_TRACE.remove();
+                                PIPELINE_TRACE_AT.remove();
                             }
                         }
                     });
