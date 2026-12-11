@@ -336,35 +336,51 @@ public final class GoogleDialerHook {
             logI("[TLF-CALL] hooks installed=" + installed + ", class=" +
                     tlfClass.getName());
 
-            // The d(List) future chain exposes this database task in its toString().
-            // Trace its execution to determine whether the account-type filter drops IDs.
+            // The d(List) future chain exposes afnz as the database query task.
+            // Its execution method may not be named call/run/get, so inspect and
+            // hook every declared instance method, filtering at runtime by SQL text.
             Class<?> queryTaskClass = Class.forName("afnz", false, classLoader);
+            StringBuilder taskShape = new StringBuilder("class=").append(queryTaskClass.getName());
+            for (Field field : queryTaskClass.getDeclaredFields()) {
+                taskShape.append(";field=").append(field.getType().getSimpleName())
+                        .append(" ").append(field.getName());
+            }
+            for (Method method : queryTaskClass.getDeclaredMethods()) {
+                taskShape.append(";method=").append(method.toGenericString());
+            }
+            logI("[CONTACT-QUERY] shape=" + taskShape);
             int taskHooks = 0;
             for (Method method : queryTaskClass.getDeclaredMethods()) {
-                if (Modifier.isStatic(method.getModifiers()) || method.getParameterTypes().length != 0)
-                    continue;
-                String name = method.getName();
-                if (!("call".equals(name) || "run".equals(name) || "get".equals(name))) continue;
+                if (Modifier.isStatic(method.getModifiers()) ||
+                        method.getDeclaringClass() == Object.class ||
+                        "toString".equals(method.getName()) ||
+                        "hashCode".equals(method.getName()) ||
+                        "equals".equals(method.getName())) continue;
                 method.setAccessible(true);
                 if (hookOnce(method, new XC_MethodHook() {
+                    private boolean isContactQueryTask(Object instance) {
+                        String object = safeDescribe(instance, 2200);
+                        return object.contains("contact_id") || object.contains("SELECT");
+                    }
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        String object = safeDescribe(param.thisObject, 1800);
-                        if (!object.contains("contact_id") && !object.contains("SELECT")) return;
+                        if (!isContactQueryTask(param.thisObject)) return;
                         logI("[CONTACT-QUERY] BEFORE method=" + method.toGenericString() +
-                                ", task=" + object);
+                                ", thread=" + Thread.currentThread().getId() +
+                                ", task=" + safeDescribe(param.thisObject, 2200) +
+                                ", args=" + describeArgs(param.args, 1800));
                     }
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String object = safeDescribe(param.thisObject, 1800);
-                        if (!object.contains("contact_id") && !object.contains("SELECT")) return;
+                        if (!isContactQueryTask(param.thisObject)) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         Throwable error = null;
                         try { error = param.getThrowable(); } catch (Throwable ignored) { }
                         logI("[CONTACT-QUERY] AFTER method=" + method.getName() +
-                                ", resultType=" + typeName(result) + ", result=[" +
-                                safeDescribe(result, 3000) + "]" +
+                                ", thread=" + Thread.currentThread().getId() +
+                                ", resultType=" + typeName(result) +
+                                ", result=" + safeDescribe(result, 3500) +
                                 (error == null ? "" : ", error=" + error));
                     }
                 })) taskHooks++;
