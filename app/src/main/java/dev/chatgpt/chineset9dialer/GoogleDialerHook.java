@@ -181,6 +181,7 @@ public final class GoogleDialerHook {
     private static void installDialpadResultAggregatorHooks(ClassLoader classLoader) {
         try {
             Class<?> aggregatorClass = Class.forName("tlc", false, classLoader);
+            installTlfMethodHooks(classLoader);
             int constructorHooks = 0;
             for (Constructor<?> constructor : aggregatorClass.getDeclaredConstructors()) {
                 Class<?>[] p = constructor.getParameterTypes();
@@ -275,6 +276,55 @@ public final class GoogleDialerHook {
             logI("[RESULT-BUILD] xkx.aE hooks installed=" + consumerHooks);
         } catch (Throwable t) {
             logError("[RESULT-AGGREGATOR] unable to install final result hooks", t);
+        }
+    }
+
+    /**
+     * Trace the methods exposed by tlc's captured tlf dependency. These calls
+     * execute synchronously inside tlc.call(); the aggregation ThreadLocal
+     * therefore ties each invocation to the exact dialpad query.
+     */
+    private static void installTlfMethodHooks(ClassLoader classLoader) {
+        try {
+            Class<?> tlfClass = Class.forName("tlf", false, classLoader);
+            int installed = 0;
+            for (Method method : tlfClass.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!("a".equals(name) || "b".equals(name) || "c".equals(name) ||
+                        "d".equals(name) || "e".equals(name))) continue;
+                if (Modifier.isStatic(method.getModifiers())) continue;
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        String query = DIALPAD_AGGREGATION_TRACE.get();
+                        if (query == null) return;
+                        logI("[TLF-CALL] BEFORE query=[" + query + "], method=" +
+                                method.toGenericString() + ", this=" +
+                                System.identityHashCode(param.thisObject) +
+                                ", args=[" + describeArgs(param.args, 2600) + "]");
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        String query = DIALPAD_AGGREGATION_TRACE.get();
+                        if (query == null) return;
+                        Object result = null;
+                        try { result = param.getResult(); } catch (Throwable ignored) { }
+                        Throwable error = null;
+                        try { error = param.getThrowable(); } catch (Throwable ignored) { }
+                        logI("[TLF-CALL] AFTER query=[" + query + "], method=" +
+                                method.getName() + ", resultType=" + typeName(result) +
+                                ", result=[" + safeDescribe(result, 3600) + "]" +
+                                (error == null ? "" : ", error=" + error.getClass().getName() +
+                                        ":" + error.getMessage()));
+                    }
+                })) installed++;
+            }
+            logI("[TLF-CALL] hooks installed=" + installed + ", class=" +
+                    tlfClass.getName());
+        } catch (Throwable t) {
+            logError("[TLF-CALL] unable to install tlf method hooks", t);
         }
     }
 
