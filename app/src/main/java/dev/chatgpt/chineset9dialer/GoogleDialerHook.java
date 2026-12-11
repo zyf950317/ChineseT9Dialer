@@ -489,9 +489,14 @@ public final class GoogleDialerHook {
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         String resultText = safeDescribe(result, 4200);
-                        boolean tracked = result != null && "ailt".equals(typeName(result)) &&
+                        // xkx.aE() is declared to return ailt, but the object
+                        // observed at runtime is the concrete aipz result container.
+                        // Track the runtime object type, not the declared interface.
+                        boolean tracked = result != null && "aipz".equals(typeName(result)) &&
                                 resultText.contains("王圳");
-                        if (tracked) TRACED_RESULTS.add(result);
+                        if (tracked) {
+                            TRACED_RESULTS.add(result);
+                        }
                         logI("[RESULT-CONSUMER] AFTER target=[" + trace +
                                 "], method=" + method.toGenericString() +
                                 ", resultType=" + typeName(result) +
