@@ -217,7 +217,8 @@ public final class GoogleDialerHook {
                         logI("[RESULT-AGGREGATOR] BEFORE identity=" +
                                 System.identityHashCode(param.thisObject) +
                                 ", query=[" + query + "], fields=[" +
-                                describeAggregatorFields(param.thisObject) + "]");
+                                describeAggregatorFields(param.thisObject) +
+                                "], tlfMethods=[" + describeAggregatorFieldMethods(param.thisObject, "a") + "]");
                     }
 
                     @Override
@@ -230,7 +231,8 @@ public final class GoogleDialerHook {
                                 ", query=[" + DIALPAD_RESULT_AGGREGATOR_QUERIES.get(param.thisObject) +
                                 "], fields=[" + describeAggregatorFields(param.thisObject) +
                                 "], resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 5000) + "]");
+                                ", result=[" + safeDescribe(result, 5000) +
+                                "], resultMethods=[" + describeTypeMethods(result == null ? null : result.getClass()) + "]");
                         DIALPAD_AGGREGATION_TRACE.remove();
                     }
                 })) callHooks++;
@@ -306,6 +308,70 @@ public final class GoogleDialerHook {
             count++;
         }
         if (fieldCount == 0) out.append(", <no instance fields in class hierarchy>");
+        return out.toString();
+    }
+
+    /** Lists the runtime API of a captured object (not its contents). */
+    private static String describeAggregatorFieldMethods(Object target, String fieldName) {
+        if (target == null || fieldName == null) return "<null>";
+        Class<?> type = target.getClass();
+        while (type != null && type != Object.class) {
+            try {
+                Field field = type.getDeclaredField(fieldName);
+                field.setAccessible(true);
+                Object value = field.get(target);
+                return describeTypeMethods(value == null ? null : value.getClass());
+            } catch (NoSuchFieldException ignored) {
+                type = type.getSuperclass();
+            } catch (Throwable t) {
+                return "<field-error:" + t.getClass().getSimpleName() + ">";
+            }
+        }
+        return "<field-not-found:" + fieldName + ">";
+    }
+
+    private static String describeTypeMethods(Class<?> targetClass) {
+        if (targetClass == null) return "<null>";
+        StringBuilder out = new StringBuilder("class=").append(targetClass.getName());
+        Set<String> signatures = new LinkedHashSet<>();
+        Class<?> type = targetClass;
+        int depth = 0;
+        while (type != null && type != Object.class && depth++ < 8) {
+            for (Method method : type.getDeclaredMethods()) {
+                try {
+                    signatures.add(method.getName() + "(" + parameterTypeNames(method.getParameterTypes()) +"):" +
+                            method.getReturnType().getSimpleName() +
+                            (Modifier.isStatic(method.getModifiers()) ? "[static]" : ""));
+                } catch (Throwable ignored) { }
+                if (signatures.size() >= 45) break;
+            }
+            for (Class<?> iface : type.getInterfaces()) {
+                for (Method method : iface.getMethods()) {
+                    signatures.add("I:" + method.getName() + "(" +
+                            parameterTypeNames(method.getParameterTypes()) + "):" +
+                            method.getReturnType().getSimpleName());
+                    if (signatures.size() >= 45) break;
+                }
+                if (signatures.size() >= 45) break;
+            }
+            if (signatures.size() >= 45) break;
+            type = type.getSuperclass();
+        }
+        int count = 0;
+        for (String signature : signatures) {
+            if (count++ >= 45) break;
+            if (out.length() > 5200) { out.append(",…"); break; }
+            out.append(";").append(signature);
+        }
+        return out.toString();
+    }
+
+    private static String parameterTypeNames(Class<?>[] types) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < types.length; i++) {
+            if (i > 0) out.append(',');
+            out.append(types[i].getSimpleName());
+        }
         return out.toString();
     }
 
