@@ -1,6 +1,7 @@
 package dev.chatgpt.chineset9dialer;
 
 import android.content.Context;
+import android.database.Cursor;
 import android.util.Log;
 
 import java.lang.reflect.Constructor;
@@ -404,6 +405,62 @@ public final class GoogleDialerHook {
             }
             logI("[CONTACT-QUERY] hooks installed=" + taskHooks + ", class=" +
                     queryTaskClass.getName());
+
+            // afnn and ahdc are concrete ContentProvider query request objects.
+            // Their a(CancellationSignal):Cursor methods are the point where the
+            // actual database result becomes observable, unlike afnz's async wrapper.
+            int cursorHooks = 0;
+            for (String queryClassName : new String[] {"afnn", "ahdc"}) {
+                try {
+                    Class<?> queryClass = Class.forName(queryClassName, false, classLoader);
+                    for (Method queryMethod : queryClass.getDeclaredMethods()) {
+                        Class<?>[] parameterTypes = queryMethod.getParameterTypes();
+                        if (!"a".equals(queryMethod.getName()) || parameterTypes.length != 1 ||
+                                !"android.os.CancellationSignal".equals(parameterTypes[0].getName()) ||
+                                !Cursor.class.isAssignableFrom(queryMethod.getReturnType())) continue;
+                        queryMethod.setAccessible(true);
+                        if (hookOnce(queryMethod, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                logI("[CONTACT-CURSOR] BEFORE class=" + queryClass.getName() +
+                                        ", identity=" + System.identityHashCode(param.thisObject) +
+                                        ", request=" + describeDeclaredFields(param.thisObject, 5000));
+                            }
+
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                Object result = null;
+                                try { result = param.getResult(); } catch (Throwable ignored) { }
+                                Throwable error = null;
+                                try { error = param.getThrowable(); } catch (Throwable ignored) { }
+                                String cursorInfo = "null";
+                                if (result instanceof Cursor) {
+                                    Cursor cursor = (Cursor) result;
+                                    try {
+                                        cursorInfo = "count=" + cursor.getCount() +
+                                                ", columns=" + java.util.Arrays.toString(cursor.getColumnNames()) +
+                                                ", position=" + cursor.getPosition() +
+                                                ", isClosed=" + cursor.isClosed();
+                                    } catch (Throwable t) {
+                                        cursorInfo = "cursor-inspection-error=" + t.getClass().getSimpleName() +
+                                                ":" + t.getMessage();
+                                    }
+                                } else if (result != null) {
+                                    cursorInfo = typeName(result) + ":" + safeDescribe(result, 1000);
+                                }
+                                logI("[CONTACT-CURSOR] AFTER class=" + queryClass.getName() +
+                                        ", identity=" + System.identityHashCode(param.thisObject) +
+                                        ", resultType=" + typeName(result) + ", " + cursorInfo +
+                                        (error == null ? "" : ", error=" + error));
+                            }
+                        })) cursorHooks++;
+                    }
+                } catch (Throwable queryClassError) {
+                    logError("[CONTACT-CURSOR] unable to hook " + queryClassName, queryClassError);
+                }
+            }
+            logI("[CONTACT-CURSOR] hooks installed=" + cursorHooks +
+                    ", classes=afnn,ahdc");
         } catch (Throwable t) {
             logError("[TLF-CALL] unable to install tlf/query task hooks", t);
         }
@@ -1121,6 +1178,25 @@ public final class GoogleDialerHook {
         }
         if (out.length() > maxLength) out.setLength(maxLength);
         return out.append("]").toString();
+    }
+
+    private static String describeDeclaredFields(Object target, int maxLength) {
+        if (target == null) return "null";
+        StringBuilder out = new StringBuilder("class=").append(target.getClass().getName());
+        for (Field field : target.getClass().getDeclaredFields()) {
+            try {
+                field.setAccessible(true);
+                Object value = field.get(target);
+                out.append("; ").append(field.getName()).append("=")
+                        .append(safeDescribe(value, 900));
+            } catch (Throwable t) {
+                out.append("; ").append(field.getName()).append("=<")
+                        .append(t.getClass().getSimpleName()).append(">");
+            }
+            if (out.length() >= maxLength) break;
+        }
+        if (out.length() > maxLength) out.setLength(maxLength);
+        return out.toString();
     }
 
     private static String safeDescribe(Object value, int maxLength) {
