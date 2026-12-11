@@ -50,6 +50,9 @@ public final class GoogleDialerHook {
     private static final Map<Object, String> DIALPAD_RESULT_AGGREGATOR_QUERIES =
             Collections.synchronizedMap(new IdentityHashMap<Object, String>());
     private static final ThreadLocal<String> DIALPAD_AGGREGATION_TRACE = new ThreadLocal<>();
+    // Associate the exact tlf dependency with its dialpad query. Its work may run on executor threads.
+    private static final Map<Object, String> TLF_INSTANCE_QUERIES =
+            Collections.synchronizedMap(new IdentityHashMap<Object, String>());
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>()));
@@ -215,6 +218,13 @@ public final class GoogleDialerHook {
                         if (!DIALPAD_RESULT_AGGREGATORS.contains(param.thisObject)) return;
                         String query = DIALPAD_RESULT_AGGREGATOR_QUERIES.get(param.thisObject);
                         DIALPAD_AGGREGATION_TRACE.set(query == null ? "<unknown>" : query);
+                        Object tlfInstance = readInstanceField(param.thisObject, "a");
+                        if (tlfInstance != null && query != null) {
+                            TLF_INSTANCE_QUERIES.put(tlfInstance, query);
+                            logI("[TLF-TRACE-BIND] query=[" + query + "], tlfIdentity=" +
+                                    System.identityHashCode(tlfInstance) + ", tlfClass=" +
+                                    tlfInstance.getClass().getName());
+                        }
                         logI("[RESULT-AGGREGATOR] BEFORE identity=" +
                                 System.identityHashCode(param.thisObject) +
                                 ", query=[" + query + "], fields=[" +
@@ -297,9 +307,10 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        String query = DIALPAD_AGGREGATION_TRACE.get();
+                        String query = TLF_INSTANCE_QUERIES.get(param.thisObject);
                         if (query == null) return;
-                        logI("[TLF-CALL] BEFORE query=[" + query + "], method=" +
+                        logI("[TLF-CALL] BEFORE query=[" + query + "], thread=" +
+                                Thread.currentThread().getId() + ", method=" +
                                 method.toGenericString() + ", this=" +
                                 System.identityHashCode(param.thisObject) +
                                 ", args=[" + describeArgs(param.args, 2600) + "]");
@@ -307,13 +318,14 @@ public final class GoogleDialerHook {
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String query = DIALPAD_AGGREGATION_TRACE.get();
+                        String query = TLF_INSTANCE_QUERIES.get(param.thisObject);
                         if (query == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         Throwable error = null;
                         try { error = param.getThrowable(); } catch (Throwable ignored) { }
-                        logI("[TLF-CALL] AFTER query=[" + query + "], method=" +
+                        logI("[TLF-CALL] AFTER query=[" + query + "], thread=" +
+                                Thread.currentThread().getId() + ", method=" +
                                 method.getName() + ", resultType=" + typeName(result) +
                                 ", result=[" + safeDescribe(result, 3600) + "]" +
                                 (error == null ? "" : ", error=" + error.getClass().getName() +
@@ -332,6 +344,23 @@ public final class GoogleDialerHook {
      * Diagnostic-only snapshot of tlc's captured inputs. Future.get() is called
      * strictly after isDone()==true, so this hook never waits for background work.
      */
+    private static Object readInstanceField(Object target, String fieldName) {
+        if (target == null || fieldName == null) return null;
+        Class<?> type = target.getClass();
+        while (type != null && type != Object.class) {
+            try {
+                Field field = type.getDeclaredField(fieldName);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {
+                type = type.getSuperclass();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     private static String describeAggregatorFields(Object target) {
         if (target == null) return "<null>";
         StringBuilder out = new StringBuilder();
