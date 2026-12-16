@@ -1,11 +1,8 @@
 package dev.chatgpt.chineset9dialer;
 
 import android.content.Context;
-import android.database.Cursor;
 import android.util.Log;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -14,9 +11,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -30,36 +25,14 @@ public final class GoogleDialerHook {
     private static final int MAX_T9_VARIANTS = 64;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
-    // Search work may cross executor threads. A ThreadLocal loses the trace at that
-    // boundary, so diagnostics use a short-lived process-wide marker instead.
-    private static volatile String PIPELINE_TRACE;
-    private static volatile long PIPELINE_TRACE_AT;
-    private static final long PIPELINE_TRACE_TTL_MS = 15_000L;
+    // Set only while the exact target contact is passing through the matcher caller chain.
+    private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_CONSUMER_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
-    private static final Set<Constructor<?>> HOOKED_CONSTRUCTORS =
-            Collections.synchronizedSet(new LinkedHashSet<Constructor<?>>());
-    // Track the exact merged-lambda instance created by the dialpad search UI.
-    // The obfuscated ldn class contains several unrelated lambda implementations;
-    // hooking every apply() invocation caused cross-task diagnostic noise.
-    private static final Set<Object> DIALPAD_SEARCH_FUNCTIONS = Collections.synchronizedSet(
-            Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>()));
-    // tlc.call() is the CP2 result aggregator that invokes xkx.aE() synchronously.
-    private static final Set<Object> DIALPAD_RESULT_AGGREGATORS = Collections.synchronizedSet(
-            Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>()));
-    private static final Map<Object, String> DIALPAD_RESULT_AGGREGATOR_QUERIES =
-            Collections.synchronizedMap(new IdentityHashMap<Object, String>());
-    private static final ThreadLocal<String> DIALPAD_AGGREGATION_TRACE = new ThreadLocal<>();
-    // Associate the exact tlf dependency with its dialpad query. Its work may run on executor threads.
-    private static final Map<Object, String> TLF_INSTANCE_QUERIES =
-            Collections.synchronizedMap(new IdentityHashMap<Object, String>());
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>()));
-    // Dump callback/receiver argument classes once; afnz itself only owns a cancellation signal.
-    private static final Set<Class<?>> CONTACT_QUERY_ARGUMENT_SHAPES =
-            Collections.synchronizedSet(new LinkedHashSet<Class<?>>());
 
     private GoogleDialerHook() { }
 
@@ -72,554 +45,11 @@ public final class GoogleDialerHook {
         }
         installNameIndexHook(classLoader);
         installNameMatcherHook(classLoader);
-        // Follow only the exact search lambda created by the dialpad UI, then
-        // follow the CP2 aggregation call that produces the UI-facing list.
-        installDialpadSearchFunctionHooks(classLoader);
-        installDialpadResultAggregatorHooks(classLoader);
-    }
-
-
-    /**
-     * ldn is an R8-merged lambda class. Its apply() method contains several
-     * unrelated branches, but the dialpad search UI constructs the specific
-     * overload (Context, String, String, acch, int) in Llcl.b(). Track that
-     * exact object identity so unrelated ldn.apply() calls cannot contaminate
-     * the trace across executor threads.
-     */
-    private static void installDialpadSearchFunctionHooks(ClassLoader classLoader) {
-        try {
-            Class<?> searchClass = Class.forName("ldn", false, classLoader);
-            int constructorsInstalled = 0;
-            for (Constructor<?> constructor : searchClass.getDeclaredConstructors()) {
-                Class<?>[] p = constructor.getParameterTypes();
-                if (p.length != 5 || p[0] != Context.class || p[1] != String.class ||
-                        p[2] != String.class || p[4] != int.class) continue;
-                constructor.setAccessible(true);
-                if (hookConstructorOnce(constructor, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.args == null || param.args.length != 5) return;
-                        String q1 = param.args[1] instanceof String ? (String) param.args[1] : null;
-                        String q2 = param.args[2] instanceof String ? (String) param.args[2] : null;
-                        if (!isT9Query(q1) && !isT9Query(q2)) return;
-                        DIALPAD_SEARCH_FUNCTIONS.add(param.thisObject);
-                        logI("[SEARCH-FUNCTION-CREATE] identity=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", query1=[" + q1 + "], query2=[" + q2 +
-                                "], branchId=" + param.args[4]);
-                    }
-                })) constructorsInstalled++;
-            }
-
-            int applyInstalled = 0;
-            for (Method method : searchClass.getDeclaredMethods()) {
-                if (!"apply".equals(method.getName()) ||
-                        method.getParameterTypes().length != 1) continue;
-                method.setAccessible(true);
-                if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!DIALPAD_SEARCH_FUNCTIONS.contains(param.thisObject)) return;
-                        logI("[SEARCH-APPLY] BEFORE identity=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", inputType=" + typeName(param.args != null && param.args.length > 0
-                                        ? param.args[0] : null) +
-                                ", input=[" + describeArgs(param.args, 2400) + "]");
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (!DIALPAD_SEARCH_FUNCTIONS.contains(param.thisObject)) return;
-                        Object result = null;
-                        try { result = param.getResult(); } catch (Throwable ignored) { }
-                        logI("[SEARCH-APPLY] AFTER identity=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 4200) + "]");
-                    }
-                })) applyInstalled++;
-            }
-            logI("[SEARCH-FUNCTION] constructorHooks=" + constructorsInstalled +
-                    ", applyHooks=" + applyInstalled + ", class=" + searchClass.getName());
-
-            // Verify that the exact search function is handed to the async
-            // future pipeline. This method is shared by other app features, so
-            // it is logged only when its second argument is our tracked object.
-            Class<?> asyncClass = Class.forName("aiwi", false, classLoader);
-            int asyncInstalled = 0;
-            for (Method method : asyncClass.getDeclaredMethods()) {
-                if (!"aU".equals(method.getName()) ||
-                        method.getParameterTypes().length != 3) continue;
-                method.setAccessible(true);
-                if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (param.args == null || param.args.length < 2 ||
-                                !DIALPAD_SEARCH_FUNCTIONS.contains(param.args[1])) return;
-                        logI("[SEARCH-ASYNC] BEFORE functionIdentity=" +
-                                System.identityHashCode(param.args[1]) +
-                                ", args=[" + describeArgs(param.args, 1800) + "]");
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.args == null || param.args.length < 2 ||
-                                !DIALPAD_SEARCH_FUNCTIONS.contains(param.args[1])) return;
-                        Object result = null;
-                        try { result = param.getResult(); } catch (Throwable ignored) { }
-                        logI("[SEARCH-ASYNC] AFTER functionIdentity=" +
-                                System.identityHashCode(param.args[1]) +
-                                ", futureType=" + typeName(result) +
-                                ", future=[" + safeDescribe(result, 1600) + "]");
-                    }
-                })) asyncInstalled++;
-            }
-            logI("[SEARCH-ASYNC] aU hooks installed=" + asyncInstalled);
-        } catch (Throwable t) {
-            logError("[SEARCH-FUNCTION] unable to install exact dialpad search hooks", t);
-        }
-    }
-
-    /**
-     * tlc is the Callable in Cp2DefaultDirectoryContactRetrieverImpl that
-     * gathers the SmartDial futures and invokes xkx.aE() to build the list
-     * returned to the caller. Its constructor stores the dialed query.
-     */
-    private static void installDialpadResultAggregatorHooks(ClassLoader classLoader) {
-        try {
-            Class<?> aggregatorClass = Class.forName("tlc", false, classLoader);
-            installTlfMethodHooks(classLoader);
-            int constructorHooks = 0;
-            for (Constructor<?> constructor : aggregatorClass.getDeclaredConstructors()) {
-                Class<?>[] p = constructor.getParameterTypes();
-                if (p.length != 4 || p[3] != String.class) continue;
-                constructor.setAccessible(true);
-                if (hookConstructorOnce(constructor, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.args == null || param.args.length != 4 ||
-                                !(param.args[3] instanceof String)) return;
-                        String query = (String) param.args[3];
-                        if (!isT9Query(query)) return;
-                        DIALPAD_RESULT_AGGREGATORS.add(param.thisObject);
-                        DIALPAD_RESULT_AGGREGATOR_QUERIES.put(param.thisObject, query);
-                        logI("[RESULT-AGGREGATOR-CREATE] identity=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", query=[" + query + "], args=" +
-                                describeArgs(param.args, 1800));
-                    }
-                })) constructorHooks++;
-            }
-
-            int callHooks = 0;
-            for (Method method : aggregatorClass.getDeclaredMethods()) {
-                if (!"call".equals(method.getName()) ||
-                        method.getParameterTypes().length != 0) continue;
-                method.setAccessible(true);
-                if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!DIALPAD_RESULT_AGGREGATORS.contains(param.thisObject)) return;
-                        String query = DIALPAD_RESULT_AGGREGATOR_QUERIES.get(param.thisObject);
-                        DIALPAD_AGGREGATION_TRACE.set(query == null ? "<unknown>" : query);
-                        Object tlfInstance = readInstanceField(param.thisObject, "a");
-                        if (tlfInstance != null && query != null) {
-                            TLF_INSTANCE_QUERIES.put(tlfInstance, query);
-                            logI("[TLF-TRACE-BIND] query=[" + query + "], tlfIdentity=" +
-                                    System.identityHashCode(tlfInstance) + ", tlfClass=" +
-                                    tlfInstance.getClass().getName());
-                        }
-                        logI("[RESULT-AGGREGATOR] BEFORE identity=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", query=[" + query + "], fields=[" +
-                                describeAggregatorFields(param.thisObject) +
-                                "], tlfMethods=[" + describeAggregatorFieldMethods(param.thisObject, "a") + "]");
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (!DIALPAD_RESULT_AGGREGATORS.contains(param.thisObject)) return;
-                        Object result = null;
-                        try { result = param.getResult(); } catch (Throwable ignored) { }
-                        logI("[RESULT-AGGREGATOR] AFTER identity=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", query=[" + DIALPAD_RESULT_AGGREGATOR_QUERIES.get(param.thisObject) +
-                                "], fields=[" + describeAggregatorFields(param.thisObject) +
-                                "], resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 5000) +
-                                "], resultMethods=[" + describeTypeMethods(result == null ? null : result.getClass()) + "]");
-                        DIALPAD_AGGREGATION_TRACE.remove();
-                    }
-                })) callHooks++;
-            }
-            logI("[RESULT-AGGREGATOR] constructorHooks=" + constructorHooks +
-                    ", callHooks=" + callHooks);
-
-            Class<?> consumerClass = Class.forName("xkx", false, classLoader);
-            int consumerHooks = 0;
-            for (Method method : consumerClass.getDeclaredMethods()) {
-                if (!"aE".equals(method.getName()) ||
-                        method.getParameterTypes().length != 3) continue;
-                method.setAccessible(true);
-                if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        String trace = DIALPAD_AGGREGATION_TRACE.get();
-                        String args = describeArgs(param.args, 5000);
-                        if (trace == null && !args.contains("王圳")) return;
-                        logI("[RESULT-BUILD] BEFORE trace=[" + trace +
-                                "], method=" + method.toGenericString() +
-                                ", args=[" + args + "]");
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = DIALPAD_AGGREGATION_TRACE.get();
-                        String args = describeArgs(param.args, 5000);
-                        Object result = null;
-                        try { result = param.getResult(); } catch (Throwable ignored) { }
-                        String resultText = safeDescribe(result, 5000);
-                        if (trace == null && !args.contains("王圳") &&
-                                !resultText.contains("王圳")) return;
-                        logI("[RESULT-BUILD] AFTER trace=[" + trace +
-                                "], resultType=" + typeName(result) +
-                                ", result=[" + resultText + "]");
-                    }
-                })) consumerHooks++;
-            }
-            logI("[RESULT-BUILD] xkx.aE hooks installed=" + consumerHooks);
-        } catch (Throwable t) {
-            logError("[RESULT-AGGREGATOR] unable to install final result hooks", t);
-        }
-    }
-
-    /**
-     * Trace the methods exposed by tlc's captured tlf dependency. These calls
-     * execute synchronously inside tlc.call(); the aggregation ThreadLocal
-     * therefore ties each invocation to the exact dialpad query.
-     */
-    private static void installTlfMethodHooks(ClassLoader classLoader) {
-        try {
-            Class<?> tlfClass = Class.forName("tlf", false, classLoader);
-            int installed = 0;
-            for (Method method : tlfClass.getDeclaredMethods()) {
-                String name = method.getName();
-                if (!("a".equals(name) || "b".equals(name) || "c".equals(name) ||
-                        "d".equals(name) || "e".equals(name))) continue;
-                if (Modifier.isStatic(method.getModifiers())) continue;
-                method.setAccessible(true);
-                if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        // tlf instances are reused by overlapping dialpad searches. Do not
-                        // attach a query label by identity: it can silently label 9264 as 926.
-                        logI("[TLF-CALL] BEFORE thread=" + Thread.currentThread().getId() +
-                                ", method=" + method.toGenericString() + ", this=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", args=[" + describeArgs(param.args, 4200) + "]");
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        Object result = null;
-                        try { result = param.getResult(); } catch (Throwable ignored) { }
-                        Throwable error = null;
-                        try { error = param.getThrowable(); } catch (Throwable ignored) { }
-                        logI("[TLF-CALL] AFTER thread=" + Thread.currentThread().getId() +
-                                ", method=" + method.getName() + ", this=" +
-                                System.identityHashCode(param.thisObject) +
-                                ", resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 4800) + "]" +
-                                (result == null ? "" : ", resultMethods=[" +
-                                        describeTypeMethods(result.getClass()) + "]") +
-                                (error == null ? "" : ", error=" + error.getClass().getName() +
-                                        ":" + error.getMessage()));
-                    }
-                })) installed++;
-            }
-            logI("[TLF-CALL] hooks installed=" + installed + ", class=" +
-                    tlfClass.getName());
-
-            // The d(List) future chain exposes afnz as the database query task.
-            // Its execution method may not be named call/run/get, so inspect and
-            // hook every declared instance method, filtering at runtime by SQL text.
-            Class<?> queryTaskClass = Class.forName("afnz", false, classLoader);
-            StringBuilder taskShape = new StringBuilder("class=").append(queryTaskClass.getName());
-            for (Field field : queryTaskClass.getDeclaredFields()) {
-                taskShape.append(";field=").append(field.getType().getSimpleName())
-                        .append(" ").append(field.getName());
-            }
-            for (Method method : queryTaskClass.getDeclaredMethods()) {
-                taskShape.append(";method=").append(method.toGenericString());
-            }
-            logI("[CONTACT-QUERY] shape=" + taskShape);
-            int taskHooks = 0;
-            for (Method method : queryTaskClass.getDeclaredMethods()) {
-                if (Modifier.isStatic(method.getModifiers()) ||
-                        method.getDeclaringClass() == Object.class ||
-                        "toString".equals(method.getName()) ||
-                        "hashCode".equals(method.getName()) ||
-                        "equals".equals(method.getName())) continue;
-                method.setAccessible(true);
-                if (hookOnce(method, new XC_MethodHook() {
-                    private boolean isContactQueryTask(Object instance) {
-                        String object = safeDescribe(instance, 2200);
-                        return object.contains("contact_id") || object.contains("SELECT");
-                    }
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!isContactQueryTask(param.thisObject)) return;
-                        if (param.args != null) {
-                            for (int i = 0; i < param.args.length; i++) {
-                                Object argument = param.args[i];
-                                if (argument == null || !CONTACT_QUERY_ARGUMENT_SHAPES.add(argument.getClass())) continue;
-                                Class<?> argumentClass = argument.getClass();
-                                StringBuilder shape = new StringBuilder("class=").append(argumentClass.getName());
-                                for (Field field : argumentClass.getDeclaredFields()) {
-                                    shape.append(";field=").append(field.getType().getSimpleName())
-                                            .append(" ").append(field.getName());
-                                }
-                                shape.append(";methods=").append(describeTypeMethods(argumentClass));
-                                logI("[CONTACT-QUERY] arg-shape index=" + i + ", " + shape);
-                            }
-                        }
-                        logI("[CONTACT-QUERY] BEFORE method=" + method.toGenericString() +
-                                ", thread=" + Thread.currentThread().getId() +
-                                ", task=" + safeDescribe(param.thisObject, 2200) +
-                                ", args=" + describeArgs(param.args, 1800));
-                    }
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (!isContactQueryTask(param.thisObject)) return;
-                        Object result = null;
-                        try { result = param.getResult(); } catch (Throwable ignored) { }
-                        Throwable error = null;
-                        try { error = param.getThrowable(); } catch (Throwable ignored) { }
-                        logI("[CONTACT-QUERY] AFTER method=" + method.getName() +
-                                ", thread=" + Thread.currentThread().getId() +
-                                ", resultType=" + typeName(result) +
-                                ", result=" + safeDescribe(result, 3500) +
-                                (error == null ? "" : ", error=" + error));
-                    }
-                })) taskHooks++;
-            }
-            logI("[CONTACT-QUERY] hooks installed=" + taskHooks + ", class=" +
-                    queryTaskClass.getName());
-
-            // afnn and ahdc are concrete ContentProvider query request objects.
-            // Their a(CancellationSignal):Cursor methods are the point where the
-            // actual database result becomes observable, unlike afnz's async wrapper.
-            int cursorHooks = 0;
-            for (String queryClassName : new String[] {"afnn", "ahdc"}) {
-                try {
-                    Class<?> queryClass = Class.forName(queryClassName, false, classLoader);
-                    for (Method queryMethod : queryClass.getDeclaredMethods()) {
-                        Class<?>[] parameterTypes = queryMethod.getParameterTypes();
-                        if (!"a".equals(queryMethod.getName()) || parameterTypes.length != 1 ||
-                                !"android.os.CancellationSignal".equals(parameterTypes[0].getName()) ||
-                                !Cursor.class.isAssignableFrom(queryMethod.getReturnType())) continue;
-                        queryMethod.setAccessible(true);
-                        if (hookOnce(queryMethod, new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                logI("[CONTACT-CURSOR] BEFORE class=" + queryClass.getName() +
-                                        ", identity=" + System.identityHashCode(param.thisObject) +
-                                        ", request=" + describeDeclaredFields(param.thisObject, 5000));
-                            }
-
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) {
-                                Object result = null;
-                                try { result = param.getResult(); } catch (Throwable ignored) { }
-                                Throwable error = null;
-                                try { error = param.getThrowable(); } catch (Throwable ignored) { }
-                                String cursorInfo = "null";
-                                if (result instanceof Cursor) {
-                                    Cursor cursor = (Cursor) result;
-                                    try {
-                                        cursorInfo = "count=" + cursor.getCount() +
-                                                ", columns=" + java.util.Arrays.toString(cursor.getColumnNames()) +
-                                                ", position=" + cursor.getPosition() +
-                                                ", isClosed=" + cursor.isClosed();
-                                        String request = describeDeclaredFields(param.thisObject, 5000);
-                                        if (request.contains("content://com.android.contacts/data/phones") &&
-                                                request.contains("contact_id IN")) {
-                                            cursorInfo += ", rows=" + describePhoneCursorRows(cursor, 12);
-                                        }
-                                    } catch (Throwable t) {
-                                        cursorInfo = "cursor-inspection-error=" + t.getClass().getSimpleName() +
-                                                ":" + t.getMessage();
-                                    }
-                                } else if (result != null) {
-                                    cursorInfo = typeName(result) + ":" + safeDescribe(result, 1000);
-                                }
-                                logI("[CONTACT-CURSOR] AFTER class=" + queryClass.getName() +
-                                        ", identity=" + System.identityHashCode(param.thisObject) +
-                                        ", resultType=" + typeName(result) + ", " + cursorInfo +
-                                        (error == null ? "" : ", error=" + error));
-                            }
-                        })) cursorHooks++;
-                    }
-                } catch (Throwable queryClassError) {
-                    logError("[CONTACT-CURSOR] unable to hook " + queryClassName, queryClassError);
-                }
-            }
-            logI("[CONTACT-CURSOR] hooks installed=" + cursorHooks +
-                    ", classes=afnn,ahdc");
-        } catch (Throwable t) {
-            logError("[TLF-CALL] unable to install tlf/query task hooks", t);
-        }
-    }
-
-    /**
-     * Diagnostic-only snapshot of tlc's captured inputs. Future.get() is called
-     * strictly after isDone()==true, so this hook never waits for background work.
-     */
-    private static Object readInstanceField(Object target, String fieldName) {
-        if (target == null || fieldName == null) return null;
-        Class<?> type = target.getClass();
-        while (type != null && type != Object.class) {
-            try {
-                Field field = type.getDeclaredField(fieldName);
-                field.setAccessible(true);
-                return field.get(target);
-            } catch (NoSuchFieldException ignored) {
-                type = type.getSuperclass();
-            } catch (Throwable ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    private static String describeAggregatorFields(Object target) {
-        if (target == null) return "<null>";
-        StringBuilder out = new StringBuilder();
-        Class<?> type = target.getClass();
-        int count = 0;
-        int fieldCount = 0;
-        out.append("class=").append(type.getName());
-        while (type != null && type != Object.class && count < 40) {
-            for (Field field : type.getDeclaredFields()) {
-                if (Modifier.isStatic(field.getModifiers())) continue;
-                fieldCount++;
-                if (out.length() > 0) out.append(", ");
-                if (out.length() > 9000) return out.append("…").toString();
-                out.append(field.getName()).append(":").append(field.getType().getSimpleName()).append("=");
-                try {
-                    field.setAccessible(true);
-                    Object value = field.get(target);
-                    out.append(describeAggregatorFieldValue(value));
-                } catch (Throwable t) {
-                    out.append("<read-error:").append(t.getClass().getSimpleName()).append(">");
-                }
-            }
-            type = type.getSuperclass();
-            count++;
-        }
-        if (fieldCount == 0) out.append(", <no instance fields in class hierarchy>");
-        return out.toString();
-    }
-
-    /** Lists the runtime API of a captured object (not its contents). */
-    private static String describeAggregatorFieldMethods(Object target, String fieldName) {
-        if (target == null || fieldName == null) return "<null>";
-        Class<?> type = target.getClass();
-        while (type != null && type != Object.class) {
-            try {
-                Field field = type.getDeclaredField(fieldName);
-                field.setAccessible(true);
-                Object value = field.get(target);
-                return describeTypeMethods(value == null ? null : value.getClass());
-            } catch (NoSuchFieldException ignored) {
-                type = type.getSuperclass();
-            } catch (Throwable t) {
-                return "<field-error:" + t.getClass().getSimpleName() + ">";
-            }
-        }
-        return "<field-not-found:" + fieldName + ">";
-    }
-
-    private static String describeTypeMethods(Class<?> targetClass) {
-        if (targetClass == null) return "<null>";
-        StringBuilder out = new StringBuilder("class=").append(targetClass.getName());
-        Set<String> signatures = new LinkedHashSet<>();
-        Class<?> type = targetClass;
-        int depth = 0;
-        while (type != null && type != Object.class && depth++ < 8) {
-            for (Method method : type.getDeclaredMethods()) {
-                try {
-                    signatures.add(method.getName() + "(" + parameterTypeNames(method.getParameterTypes()) +"):" +
-                            method.getReturnType().getSimpleName() +
-                            (Modifier.isStatic(method.getModifiers()) ? "[static]" : ""));
-                } catch (Throwable ignored) { }
-                if (signatures.size() >= 45) break;
-            }
-            for (Class<?> iface : type.getInterfaces()) {
-                for (Method method : iface.getMethods()) {
-                    signatures.add("I:" + method.getName() + "(" +
-                            parameterTypeNames(method.getParameterTypes()) + "):" +
-                            method.getReturnType().getSimpleName());
-                    if (signatures.size() >= 45) break;
-                }
-                if (signatures.size() >= 45) break;
-            }
-            if (signatures.size() >= 45) break;
-            type = type.getSuperclass();
-        }
-        int count = 0;
-        for (String signature : signatures) {
-            if (count++ >= 45) break;
-            if (out.length() > 5200) { out.append(",…"); break; }
-            out.append(";").append(signature);
-        }
-        return out.toString();
-    }
-
-    private static String parameterTypeNames(Class<?>[] types) {
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < types.length; i++) {
-            if (i > 0) out.append(',');
-            out.append(types[i].getSimpleName());
-        }
-        return out.toString();
-    }
-
-    private static String describeAggregatorFieldValue(Object value) {
-        if (value == null) return "null";
-        if (value instanceof Future<?>) {
-            Future<?> future = (Future<?>) value;
-            boolean done;
-            boolean cancelled;
-            try { done = future.isDone(); } catch (Throwable t) { done = false; }
-            try { cancelled = future.isCancelled(); } catch (Throwable t) { cancelled = false; }
-            StringBuilder out = new StringBuilder("Future{")
-                    .append("identity=").append(System.identityHashCode(value))
-                    .append(",done=").append(done)
-                    .append(",cancelled=").append(cancelled);
-            if (done && !cancelled) {
-                try {
-                    Object resolved = future.get(); // non-blocking because isDone() was true
-                    out.append(",valueType=").append(typeName(resolved))
-                            .append(",value=").append(safeDescribe(resolved, 1800));
-                } catch (Throwable t) {
-                    out.append(",getError=").append(t.getClass().getSimpleName());
-                    if (t.getCause() != null) out.append(":").append(t.getCause().getClass().getSimpleName());
-                }
-            }
-            return out.append("}").toString();
-        }
-        return typeName(value) + "#" + System.identityHashCode(value) + "=" + safeDescribe(value, 1000);
-    }
-
-    private static boolean hookConstructorOnce(Constructor<?> constructor,
-                                               XC_MethodHook callback) {
-        synchronized (HOOKED_CONSTRUCTORS) {
-            if (HOOKED_CONSTRUCTORS.contains(constructor)) return false;
-            XposedBridge.hookMethod(constructor, callback);
-            HOOKED_CONSTRUCTORS.add(constructor);
-            return true;
-        }
+        installPipelineTraceHooks(classLoader);
+        installResultListAccessHooks(classLoader);
+        installResultTransformHook(classLoader);
+        installResultConsumerHook(classLoader);
+        installGroupedResultAccessHooks(classLoader);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -744,6 +174,9 @@ public final class GoogleDialerHook {
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
                                         traceName + "], thread=" +
                                         Thread.currentThread().getName());
+                                if (traceName.contains("王圳")) {
+                                    PIPELINE_TRACE.set(traceQuery + " | " + traceName);
+                                }
                             }
                         }
 
@@ -842,7 +275,7 @@ public final class GoogleDialerHook {
                     boolean added = hookOnce(method, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            String trace = activePipelineTrace();
+                            String trace = PIPELINE_TRACE.get();
                             if (trace == null) return;
                             Object result = null;
                             try {
@@ -865,31 +298,19 @@ public final class GoogleDialerHook {
                                     resultSize = ", resultSize=" + java.lang.reflect.Array.getLength(result);
                                 }
                             } catch (Throwable ignored) { }
-                            String resultType = typeName(result);
                             logI("[PIPE] target=[" + trace + "], frame=" +
                                     target[0] + "." + target[1] +
-                                    ", resultType=" + resultType + resultSize +
+                                    ", resultType=" + typeName(result) + resultSize +
                                     ", result=[" + resultText + "]");
-
-                            // Focused diagnostics for the real result path. Include the
-                            // exact obfuscated method signature and arguments so a false
-                            // Boolean or a converted result can be attributed to its caller.
-                            if ("aipz".equals(resultType) || "aiqe".equals(resultType) ||
-                                    (result instanceof Boolean && !((Boolean) result))) {
-                                logI("[PIPE-DETAIL] target=[" + trace +
-                                        "], method=" + method.toGenericString() +
-                                        ", args=[" + describeArgs(param.args, 2200) +
-                                        "], resultType=" + resultType +
-                                        ", result=[" + resultText + "]");
-                            }
-
-                            if ("aipz".equals(resultType) &&
+                            if ("aipz".equals(typeName(result)) &&
                                     resultText.contains("王圳")) {
-                                boolean newlyTracked = TRACED_RESULTS.add(result);
-                                logI("[RESULT-LIST-V2] captured=" + newlyTracked +
-                                        ", identity=" + System.identityHashCode(result) +
-                                        ", source=" + target[0] + "." + target[1] +
-                                        ", size=" + resultSize);
+                                TRACED_RESULTS.add(result);
+                                logI("[RESULT-LIST] captured identity=" +
+                                        System.identityHashCode(result) +
+                                        ", source=" + target[0] + "." + target[1]);
+                            }
+                            if ("abxq".equals(target[0]) && "run".equals(target[1])) {
+                                PIPELINE_TRACE.remove();
                             }
                         }
                     });
@@ -988,9 +409,7 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        // Do not depend on the list iterator and transform running on
-                        // the same thread as aipz.get(). The active search marker is global.
-                        String trace = activePipelineTrace();
+                        String trace = RESULT_TRANSFORM_TRACE.get();
                         if (trace == null) return;
                         Object input = param.args != null && param.args.length > 0
                                 ? param.args[0] : null;
@@ -1019,6 +438,7 @@ public final class GoogleDialerHook {
                                 ", outputIdentity=" + outputIdentity +
                                 ", trackedOutput=" + trackedOutput +
                                 ", output=[" + outputText + "]");
+                        RESULT_TRANSFORM_TRACE.remove();
                     }
                 })) installed++;
             }
@@ -1044,7 +464,7 @@ public final class GoogleDialerHook {
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        String trace = activePipelineTrace();
+                        String trace = RESULT_CONSUMER_TRACE.get();
                         if (trace == null) return;
                         StringBuilder caller = new StringBuilder();
                         StackTraceElement[] frames = Thread.currentThread().getStackTrace();
@@ -1064,25 +484,21 @@ public final class GoogleDialerHook {
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = activePipelineTrace();
+                        String trace = RESULT_CONSUMER_TRACE.get();
                         if (trace == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         String resultText = safeDescribe(result, 4200);
-                        // xkx.aE() is declared to return ailt, but the object
-                        // observed at runtime is the concrete aipz result container.
-                        // Track the runtime object type, not the declared interface.
                         boolean tracked = result != null && "aipz".equals(typeName(result)) &&
                                 resultText.contains("王圳");
-                        if (tracked) {
-                            TRACED_RESULTS.add(result);
-                        }
+                        if (tracked) TRACED_RESULTS.add(result);
                         logI("[RESULT-CONSUMER] AFTER target=[" + trace +
                                 "], method=" + method.toGenericString() +
                                 ", resultType=" + typeName(result) +
                                 ", resultIdentity=" + (result == null ? 0 : System.identityHashCode(result)) +
                                 ", trackedGroupedResult=" + tracked +
                                 ", result=[" + resultText + "]");
+                        RESULT_CONSUMER_TRACE.remove();
                     }
                 })) installed++;
             }
@@ -1156,23 +572,6 @@ public final class GoogleDialerHook {
             logError("[RESULT-GROUP-READ] unable to hook aipz concrete result", t);
         }
     }
-
-    private static String activePipelineTrace() {
-        String trace = PIPELINE_TRACE;
-        long startedAt = PIPELINE_TRACE_AT;
-        if (trace == null) return null;
-        if (startedAt <= 0L || System.currentTimeMillis() - startedAt > PIPELINE_TRACE_TTL_MS) {
-            // Clear only the marker instance we inspected; a newer search may have
-            // replaced it concurrently.
-            if (PIPELINE_TRACE == trace && PIPELINE_TRACE_AT == startedAt) {
-                PIPELINE_TRACE = null;
-                PIPELINE_TRACE_AT = 0L;
-            }
-            return null;
-        }
-        return trace;
-    }
-
     private static String describeArgs(Object[] args, int maxLength) {
         if (args == null) return "null";
         StringBuilder out = new StringBuilder("[");
@@ -1183,81 +582,6 @@ public final class GoogleDialerHook {
         }
         if (out.length() > maxLength) out.setLength(maxLength);
         return out.append("]").toString();
-    }
-
-    private static String describeDeclaredFields(Object target, int maxLength) {
-        if (target == null) return "null";
-        StringBuilder out = new StringBuilder("class=").append(target.getClass().getName());
-        for (Field field : target.getClass().getDeclaredFields()) {
-            try {
-                field.setAccessible(true);
-                Object value = field.get(target);
-                out.append("; ").append(field.getName()).append("=")
-                        .append(describeFieldValue(value, 900));
-            } catch (Throwable t) {
-                out.append("; ").append(field.getName()).append("=<")
-                        .append(t.getClass().getSimpleName()).append(">");
-            }
-            if (out.length() >= maxLength) break;
-        }
-        if (out.length() > maxLength) out.setLength(maxLength);
-        return out.toString();
-    }
-
-
-    private static String describeFieldValue(Object value, int maxLength) {
-        if (value == null) return "null";
-        Class<?> type = value.getClass();
-        if (!type.isArray()) return safeDescribe(value, maxLength);
-        int length = java.lang.reflect.Array.getLength(value);
-        StringBuilder out = new StringBuilder("[");
-        for (int i = 0; i < length; i++) {
-            if (i > 0) out.append(", ");
-            out.append(safeDescribe(java.lang.reflect.Array.get(value, i), 180));
-            if (out.length() >= maxLength) break;
-        }
-        if (out.length() > maxLength) out.setLength(maxLength);
-        return out.append("]").toString();
-    }
-
-    private static String describePhoneCursorRows(Cursor cursor, int limit) {
-        int oldPosition = -1;
-        try {
-            oldPosition = cursor.getPosition();
-            String[] wanted = {"display_name", "contact_id", "data1"};
-            int[] indexes = new int[wanted.length];
-            for (int i = 0; i < wanted.length; i++) {
-                indexes[i] = cursor.getColumnIndex(wanted[i]);
-            }
-            StringBuilder out = new StringBuilder("[");
-            int count = Math.min(cursor.getCount(), limit);
-            for (int row = 0; row < count; row++) {
-                if (!cursor.moveToPosition(row)) continue;
-                if (row > 0) out.append(", ");
-                out.append("{");
-                for (int col = 0; col < wanted.length; col++) {
-                    if (col > 0) out.append(", ");
-                    out.append(wanted[col]).append("=");
-                    int index = indexes[col];
-                    if (index < 0 || cursor.isNull(index)) {
-                        out.append("null");
-                    } else {
-                        String value = cursor.getString(index);
-                        if ("data1".equals(wanted[col]) && value != null) {
-                            value = value.length() <= 4 ? "****" : "****" + value.substring(value.length() - 4);
-                        }
-                        out.append(value);
-                    }
-                }
-                out.append("}");
-            }
-            if (cursor.getCount() > limit) out.append(", ...+").append(cursor.getCount() - limit);
-            return out.append("]").toString();
-        } catch (Throwable t) {
-            return "<row-dump-error:" + t.getClass().getSimpleName() + ">";
-        } finally {
-            try { cursor.moveToPosition(oldPosition); } catch (Throwable ignored) { }
-        }
     }
 
     private static String safeDescribe(Object value, int maxLength) {
