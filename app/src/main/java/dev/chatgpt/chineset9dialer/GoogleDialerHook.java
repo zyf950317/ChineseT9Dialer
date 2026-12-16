@@ -589,6 +589,15 @@ public final class GoogleDialerHook {
             for (Method method : scoringClass.getDeclaredMethods()) {
                 String name = method.getName();
                 if (!("h".equals(name) || "i".equals(name))) continue;
+                // The score helper used by tlc.call() is exactly:
+                // static int aeqm.i(Context, String displayName, String query, ArrayList)
+                // Do not alter unrelated overloads or other score helpers.
+                if ("i".equals(name)) {
+                    Class<?>[] p = method.getParameterTypes();
+                    if (method.getReturnType() != int.class || p.length != 4 ||
+                            p[0] != Context.class || p[1] != String.class ||
+                            p[2] != String.class || p[3] != ArrayList.class) continue;
+                }
                 method.setAccessible(true);
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
@@ -606,6 +615,41 @@ public final class GoogleDialerHook {
                         if (trace == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
+
+                        // Google Dialer's native scorer does not know about the custom
+                        // Chinese T9 variants. In v8 we observed it return -1 for a
+                        // contact that had already passed our Chinese T9 matcher and
+                        // was present in xkx.aE()'s grouped result. A -1 is the
+                        // no-match sentinel, so promote only an exact custom T9 prefix
+                        // match to score 0 (the start-of-name match rank). Preserve all
+                        // native scores and all non-Chinese/non-T9 behavior.
+                        if ("i".equals(method.getName()) && result instanceof Integer &&
+                                ((Integer) result) < 0 && param.args != null &&
+                                param.args.length == 4 && param.args[0] instanceof Context &&
+                                param.args[1] instanceof String && param.args[2] instanceof String) {
+                            Context context = (Context) param.args[0];
+                            String displayName = (String) param.args[1];
+                            String query = (String) param.args[2];
+                            if (containsHan(displayName) && isT9Query(query)) {
+                                try {
+                                    Set<String> variants = makeT9Variants(displayName, context);
+                                    String matched = null;
+                                    for (String digits : variants) {
+                                        if (digits.startsWith(query)) { matched = digits; break; }
+                                    }
+                                    if (matched != null) {
+                                        param.setResult(0);
+                                        result = 0;
+                                        logI("[RESULT-SCORE] OVERRIDE customT9=true, query=[" +
+                                                query + "], name=[" + displayName +
+                                                "], matchedPrefix=[" + matched +
+                                                "], native=-1, override=0");
+                                    }
+                                } catch (Throwable t) {
+                                    logError("[RESULT-SCORE] custom score override failed; native score preserved", t);
+                                }
+                            }
+                        }
                         logI("[RESULT-SCORE] AFTER target=[" + trace +
                                 "], method=" + method.toGenericString() +
                                 ", resultType=" + typeName(result) +
