@@ -4,6 +4,7 @@ import android.content.Context;
 import android.util.Log;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -51,6 +52,7 @@ public final class GoogleDialerHook {
         installResultTransformHook(classLoader);
         installResultConsumerHook(classLoader);
         installResultCallerTraceHooks(classLoader);
+        installResultScoringTraceHooks(classLoader);
         installGroupedResultAccessHooks(classLoader);
     }
 
@@ -556,7 +558,8 @@ public final class GoogleDialerHook {
                             logI("[RESULT-CALLER] AFTER target=[" + trace +
                                     "], frame=" + target[0] + "." + target[1] +
                                     ", resultType=" + typeName(result) +
-                                    ", result=[" + safeDescribe(result, 2400) + "]");
+                                    ", result=[" + safeDescribe(result, 2400) + "]" +
+                                ", fields=[" + describeObjectFields(result, 1800) + "]");
                             if ("abwm".equals(target[0]) && "run".equals(target[1])) {
                                 RESULT_CALLER_TRACE.remove();
                             }
@@ -570,6 +573,77 @@ public final class GoogleDialerHook {
                         target[0] + "." + target[1], t);
             }
         }
+    }
+
+
+    /**
+     * Trace the post-grouping score/filter helpers called from tlc.call().
+     * In the target APK, tlc.call() invokes aeqm.h(...) repeatedly after
+     * xkx.aE(...) has produced the grouped contact list. These hooks are
+     * conditional on the result-caller marker to avoid logging unrelated work.
+     */
+    private static void installResultScoringTraceHooks(ClassLoader classLoader) {
+        try {
+            Class<?> scoringClass = Class.forName("aeqm", false, classLoader);
+            int installed = 0;
+            for (Method method : scoringClass.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!("h".equals(name) || "i".equals(name))) continue;
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        String trace = RESULT_CALLER_TRACE.get();
+                        if (trace == null) return;
+                        logI("[RESULT-SCORE] BEFORE target=[" + trace +
+                                "], method=" + method.toGenericString() +
+                                ", args=[" + describeArgs(param.args, 1800) + "]");
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        String trace = RESULT_CALLER_TRACE.get();
+                        if (trace == null) return;
+                        Object result = null;
+                        try { result = param.getResult(); } catch (Throwable ignored) { }
+                        logI("[RESULT-SCORE] AFTER target=[" + trace +
+                                "], method=" + method.toGenericString() +
+                                ", resultType=" + typeName(result) +
+                                ", result=[" + safeDescribe(result, 1000) + "]");
+                    }
+                })) installed++;
+            }
+            logI("[RESULT-SCORE] aeqm.h/i hooks installed=" + installed);
+        } catch (Throwable t) {
+            logError("[RESULT-SCORE] unable to hook aeqm.h/i", t);
+        }
+    }
+
+    private static String describeObjectFields(Object object, int maxChars) {
+        if (object == null) return "null";
+        StringBuilder out = new StringBuilder();
+        Class<?> current = object.getClass();
+        int count = 0;
+        while (current != null && current != Object.class && count < 24) {
+            for (Field field : current.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(object);
+                    if (out.length() > 0) out.append(", ");
+                    out.append(current.getSimpleName()).append(".").append(field.getName())
+                            .append(":").append(field.getType().getSimpleName()).append("=")
+                            .append(safeDescribe(value, 320));
+                    if (out.length() >= maxChars) return out.substring(0, maxChars) + "...";
+                } catch (Throwable t) {
+                    if (out.length() > 0) out.append(", ");
+                    out.append(field.getName()).append("=<").append(t.getClass().getSimpleName()).append(">");
+                }
+            }
+            current = current.getSuperclass();
+            count++;
+        }
+        return out.toString();
     }
 
     private static void installGroupedResultAccessHooks(ClassLoader classLoader) {
