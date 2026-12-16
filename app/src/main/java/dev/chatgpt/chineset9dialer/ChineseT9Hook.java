@@ -277,6 +277,25 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         }
     }
 
+    /** Apply the same pinyin-to-Han-character bolding used by the AOSP branch. */
+    static CharSequence createGoogleHighlightedName(
+            String query, String name, Context context, CharSequence original) {
+        if (query == null || name == null || context == null || original == null ||
+                !containsHan(name) || !isValidHighlightQuery(query) ||
+                !name.contentEquals(original)) return original;
+        PinyinT9Match match = matchesPinyinT9(context, name, query);
+        if (match == null) return original;
+        ArrayList<int[]> ranges = findPinyinHighlightRanges(name, query, match, context);
+        if (ranges.isEmpty()) return original;
+        SpannableString copy = new SpannableString(original);
+        for (int[] range : ranges) {
+            if (!hasExactBoldSpan(copy, range[0], range[1])) {
+                copy.setSpan(new StyleSpan(Typeface.BOLD), range[0], range[1], 17);
+            }
+        }
+        return copy;
+    }
+
     private static boolean isValidHighlightQuery(String query) {
         if (query == null || query.isEmpty()) return false;
         for (int i = 0; i < query.length(); i++) {

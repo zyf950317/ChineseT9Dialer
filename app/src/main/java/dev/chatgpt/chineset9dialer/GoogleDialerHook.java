@@ -2,6 +2,7 @@ package dev.chatgpt.chineset9dialer;
 
 import android.content.Context;
 import android.util.Log;
+import android.text.SpannableString;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Field;
@@ -46,6 +47,7 @@ public final class GoogleDialerHook {
             return;
         }
         installNameIndexHook(classLoader);
+        installEnhancedNameHighlightHook(classLoader);
         installNameMatcherHook(classLoader);
         installPipelineTraceHooks(classLoader);
         installResultListAccessHooks(classLoader);
@@ -54,6 +56,76 @@ public final class GoogleDialerHook {
         installResultCallerTraceHooks(classLoader);
         installResultScoringTraceHooks(classLoader);
         installGroupedResultAccessHooks(classLoader);
+    }
+
+    /**
+     * Google Dialer keeps enhanced-search name formatting in a separate utility.
+     * Discover the exact overload at runtime rather than assuming the AOSP signature.
+     */
+    private static void installEnhancedNameHighlightHook(ClassLoader classLoader) {
+        final String className =
+                "com.android.dialer.searchfragment.enhancedsearch.EnhancedQueryBoldingUtil";
+        final String methodName = "getNameWithQueryBoldedAndColored";
+        try {
+            Class<?> utility = Class.forName(className, false, classLoader);
+            int installed = 0;
+            for (Method method : utility.getDeclaredMethods()) {
+                if (!methodName.equals(method.getName()) ||
+                        !CharSequence.class.isAssignableFrom(method.getReturnType())) continue;
+                Class<?>[] types = method.getParameterTypes();
+                int stringCount = 0;
+                boolean hasContext = false;
+                for (Class<?> type : types) {
+                    if (type == String.class) stringCount++;
+                    if (Context.class.isAssignableFrom(type)) hasContext = true;
+                }
+                if (stringCount < 2 || !hasContext) {
+                    logI("[HIGHLIGHT] discovered unsupported overload: " +
+                            method.toGenericString());
+                    continue;
+                }
+                method.setAccessible(true);
+                if (hookOnce(method, new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.hasThrowable() || param.args == null) return;
+                            Context context = null;
+                            String query = null;
+                            String name = null;
+                            for (Object arg : param.args) {
+                                if (arg instanceof Context) context = (Context) arg;
+                            }
+                            for (Object arg : param.args) {
+                                if (!(arg instanceof String)) continue;
+                                String value = (String) arg;
+                                if (isT9Query(value)) query = value;
+                                else if (containsHan(value)) name = value;
+                            }
+                            Object result = param.getResult();
+                            if (context == null || query == null || name == null ||
+                                    !(result instanceof CharSequence)) return;
+                            CharSequence highlighted = ChineseT9Hook.createGoogleHighlightedName(
+                                    query, name, context, (CharSequence) result);
+                            if (highlighted != result && highlighted instanceof SpannableString) {
+                                param.setResult(highlighted);
+                                logI("[HIGHLIGHT] applied Chinese T9 bold spans; query=[" +
+                                        query + "], name=[" + name + "], method=" +
+                                        method.toGenericString());
+                            }
+                        } catch (Throwable t) {
+                            logError("[HIGHLIGHT] formatting failed; native result preserved", t);
+                        }
+                    }
+                })) installed++;
+                logI("[HIGHLIGHT] hooked Google enhanced formatter: " +
+                        method.toGenericString());
+            }
+            logI("[HIGHLIGHT] enhanced formatter hooks installed=" + installed);
+        } catch (ClassNotFoundException missing) {
+            logI("[HIGHLIGHT] Google enhanced formatter class not found: " + className);
+        } catch (Throwable t) {
+            logError("[HIGHLIGHT] unable to install Google enhanced formatter hook", t);
+        }
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -634,16 +706,27 @@ public final class GoogleDialerHook {
                                 try {
                                     Set<String> variants = makeT9Variants(displayName, context);
                                     String matched = null;
+                                    int customRank = -1;
+                                    int variantRank = 0;
                                     for (String digits : variants) {
-                                        if (digits.startsWith(query)) { matched = digits; break; }
+                                        if (digits.startsWith(query)) {
+                                            matched = digits;
+                                            customRank = variantRank;
+                                            break;
+                                        }
+                                        variantRank++;
                                     }
                                     if (matched != null) {
-                                        param.setResult(0);
-                                        result = 0;
+                                        // Preserve the generator's LinkedHashSet insertion
+                                        // order instead of flattening every custom match to
+                                        // the same score. Lower variant rank is preferred.
+                                        param.setResult(customRank);
+                                        result = customRank;
                                         logI("[RESULT-SCORE] OVERRIDE customT9=true, query=[" +
                                                 query + "], name=[" + displayName +
                                                 "], matchedPrefix=[" + matched +
-                                                "], native=-1, override=0");
+                                                "], variantRank=" + customRank +
+                                                ", native=-1, override=" + customRank);
                                     }
                                 } catch (Throwable t) {
                                     logError("[RESULT-SCORE] custom score override failed; native score preserved", t);
