@@ -283,7 +283,14 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         if (query == null || name == null || context == null || original == null ||
                 !containsHan(name) || !isValidHighlightQuery(query) ||
                 !name.contentEquals(original)) return original;
-        PinyinT9Match match = matchesPinyinT9(context, name, query);
+        PinyinT9Match match;
+        try {
+            match = matchesPinyinT9(context, name, query);
+        } catch (Throwable t) {
+            Log.w(HIGHLIGHT_TAG,
+                    "Google highlight matching failed; native result preserved", t);
+            return original;
+        }
         if (match == null) return original;
         ArrayList<int[]> ranges = findPinyinHighlightRanges(name, query, match, context);
         if (ranges.isEmpty()) return original;
