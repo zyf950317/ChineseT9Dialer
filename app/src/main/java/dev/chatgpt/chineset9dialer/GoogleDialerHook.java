@@ -29,6 +29,7 @@ public final class GoogleDialerHook {
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_CONSUMER_TRACE = new ThreadLocal<>();
+    private static final ThreadLocal<String> RESULT_CALLER_TRACE = new ThreadLocal<>();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
@@ -49,6 +50,7 @@ public final class GoogleDialerHook {
         installResultListAccessHooks(classLoader);
         installResultTransformHook(classLoader);
         installResultConsumerHook(classLoader);
+        installResultCallerTraceHooks(classLoader);
         installGroupedResultAccessHooks(classLoader);
     }
 
@@ -498,6 +500,10 @@ public final class GoogleDialerHook {
                                 ", resultIdentity=" + (result == null ? 0 : System.identityHashCode(result)) +
                                 ", trackedGroupedResult=" + tracked +
                                 ", result=[" + resultText + "]");
+                        RESULT_CALLER_TRACE.set(trace + "; xkxResult=" +
+                                typeName(result) + "#" +
+                                (result == null ? 0 : System.identityHashCode(result)) +
+                                "; containsTarget=" + resultText.contains("王圳"));
                         RESULT_CONSUMER_TRACE.remove();
                     }
                 })) installed++;
@@ -514,6 +520,58 @@ public final class GoogleDialerHook {
      * abstract inherited methods: Xposed rejects those and one rejection used
      * to abort installation before any usable method was hooked.
      */
+    private static void installResultCallerTraceHooks(ClassLoader classLoader) {
+        String[][] targets = {
+                {"tlc", "call"},
+                {"ajgn", "call"},
+                {"ajhb", "a"},
+                {"ajig", "run"},
+                {"abwm", "run"}
+        };
+        for (String[] target : targets) {
+            try {
+                Class<?> clazz = Class.forName(target[0], false, classLoader);
+                int installed = 0;
+                for (Method method : clazz.getDeclaredMethods()) {
+                    if (!target[1].equals(method.getName()) ||
+                            Modifier.isAbstract(method.getModifiers())) continue;
+                    method.setAccessible(true);
+                    if (hookOnce(method, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            String trace = RESULT_CALLER_TRACE.get();
+                            if (trace == null) return;
+                            logI("[RESULT-CALLER] BEFORE target=[" + trace +
+                                    "], frame=" + target[0] + "." + target[1] +
+                                    ", method=" + method.toGenericString() +
+                                    ", args=[" + describeArgs(param.args, 1800) + "]");
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            String trace = RESULT_CALLER_TRACE.get();
+                            if (trace == null) return;
+                            Object result = null;
+                            try { result = param.getResult(); } catch (Throwable ignored) { }
+                            logI("[RESULT-CALLER] AFTER target=[" + trace +
+                                    "], frame=" + target[0] + "." + target[1] +
+                                    ", resultType=" + typeName(result) +
+                                    ", result=[" + safeDescribe(result, 2400) + "]");
+                            if ("abwm".equals(target[0]) && "run".equals(target[1])) {
+                                RESULT_CALLER_TRACE.remove();
+                            }
+                        }
+                    })) installed++;
+                }
+                logI("[RESULT-CALLER] " + target[0] + "." + target[1] +
+                        " hooks installed=" + installed);
+            } catch (Throwable t) {
+                logError("[RESULT-CALLER] unable to hook " +
+                        target[0] + "." + target[1], t);
+            }
+        }
+    }
+
     private static void installGroupedResultAccessHooks(ClassLoader classLoader) {
         try {
             Class<?> groupedClass = Class.forName("aipz", false, classLoader);
