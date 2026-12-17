@@ -13,6 +13,7 @@ import java.lang.reflect.Modifier;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.FilterInputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.HashMap;
@@ -25,6 +26,8 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -508,17 +511,18 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
         diag("POLY DATA LOAD BEGIN: modulePackage=" + MODULE_PACKAGE +
                 ", targetPackage=" + targetContext.getPackageName());
         try {
-            // The target app's PackageManager may hide the LSPosed module package.
-            // Read the asset directly from the module APK through the module classloader.
+            // Android APK assets are not Java classpath resources. LSPosed's module
+            // classloader exposes the installed module APK path in its description;
+            // read the asset entry from that APK instead of getResourceAsStream().
             ClassLoader moduleClassLoader = ChineseT9Hook.class.getClassLoader();
             diag("POLY DATA CLASSLOADER: " + String.valueOf(moduleClassLoader));
-            InputStream assetStream = moduleClassLoader == null ? null
-                    : moduleClassLoader.getResourceAsStream("assets/pinyin-data.txt");
+            InputStream assetStream = openModuleAsset(targetContext, moduleClassLoader,
+                    "assets/pinyin-data.txt");
             if (assetStream == null) {
                 throw new java.io.FileNotFoundException(
-                        "Module classloader cannot find assets/pinyin-data.txt");
+                        "Unable to open assets/pinyin-data.txt from installed module APK");
             }
-            diag("POLY DATA ASSET OPEN OK: assets/pinyin-data.txt via module classloader");
+            diag("POLY DATA ASSET OPEN OK: assets/pinyin-data.txt from module APK");
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     assetStream, StandardCharsets.UTF_8))) {
                 String line;
@@ -559,6 +563,57 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
                     Log.getStackTraceString(t));
         }
         return result;
+    }
+
+    private static InputStream openModuleAsset(Context targetContext,
+            ClassLoader moduleClassLoader, String assetName) throws Exception {
+        String apkPath = null;
+        if (moduleClassLoader != null) {
+            String loaderDescription = String.valueOf(moduleClassLoader);
+            String marker = "module=";
+            int markerIndex = loaderDescription.indexOf(marker);
+            if (markerIndex >= 0) {
+                int pathStart = markerIndex + marker.length();
+                int pathEnd = loaderDescription.indexOf(',', pathStart);
+                if (pathEnd < 0) pathEnd = loaderDescription.indexOf(']', pathStart);
+                if (pathEnd > pathStart) {
+                    apkPath = loaderDescription.substring(pathStart, pathEnd).trim();
+                }
+            }
+        }
+
+        // Fallback for LSPosed versions whose classloader description differs.
+        if (apkPath == null || apkPath.isEmpty()) {
+            try {
+                android.content.pm.ApplicationInfo moduleInfo =
+                        targetContext.getPackageManager().getApplicationInfo(MODULE_PACKAGE, 0);
+                apkPath = moduleInfo.sourceDir;
+                diag("POLY DATA APK PATH: resolved through PackageManager");
+            } catch (Throwable t) {
+                diag("POLY DATA APK PATH: PackageManager fallback unavailable: " + t);
+            }
+        }
+        if (apkPath == null || apkPath.isEmpty()) return null;
+
+        ZipFile apk = new ZipFile(apkPath);
+        ZipEntry entry = apk.getEntry(assetName);
+        if (entry == null) {
+            apk.close();
+            throw new java.io.FileNotFoundException(
+                    "Asset entry " + assetName + " not found in " + apkPath);
+        }
+        diag("POLY DATA APK PATH: " + apkPath + ", assetBytes=" + entry.getSize());
+        final ZipFile ownedApk = apk;
+        return new FilterInputStream(ownedApk.getInputStream(entry)) {
+            @Override
+            public void close() throws java.io.IOException {
+                try {
+                    super.close();
+                } finally {
+                    ownedApk.close();
+                }
+            }
+        };
     }
 
     private static String normalizePinyin(String value) {
