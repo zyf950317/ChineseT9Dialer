@@ -80,3 +80,8 @@ Xposed API 以 `compileOnly` 方式声明，不会被打包进模块 APK。
 ## v13 mixed-prefix fix
 
 Mixed full-pinyin/initials candidates now have an independent budget and are not blocked when full/initials variants exceed the general variant threshold. Added targeted diagnostics for Shenzhen mixed query 74369.
+
+
+## v14 progressive-index fix
+
+Google Dialer's candidate lookup can reject a contact before the custom matcher is called if the requested digit prefix is not present as an independent index token. The name index now adds dollar-encoded progressive prefixes (up to 24 digits per variant, with a 1024 unique-prefix budget) alongside complete T9 variants. This specifically targets disappearing results after additional digits, including 7436 -> 74369 and 38482 -> 3848264. Added index diagnostics for Shenzhen, Fuhuang, and Wang Zhen, and expanded result-pipeline trace queries.

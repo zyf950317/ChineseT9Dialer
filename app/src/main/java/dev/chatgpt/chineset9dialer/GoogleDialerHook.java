@@ -277,27 +277,59 @@ public final class GoogleDialerHook {
                             return;
                         }
 
-                        List<String> additions = new ArrayList<>();
+                        // Google Dialer's name index is token-oriented: the matcher is
+                        // never called if the query token is absent from this index.
+                        // A complete T9 variant alone is insufficient for progressive
+                        // input on builds where the index lookup does not do prefix scans.
+                        // Add each progressive prefix as its own dollar-encoded token.
+                        LinkedHashSet<String> indexTerms = new LinkedHashSet<>();
+                        int prefixTerms = 0;
+                        final int MAX_INDEX_PREFIX_TERMS = 1024;
                         for (String digits : digitsVariants) {
-                            String segment = encodeDollarSeparated(digits);
-                            if (!originalIndex.contains(segment) && !additions.contains(segment)) {
-                                additions.add(segment);
+                            if (digits == null || digits.isEmpty()) continue;
+                            indexTerms.add(encodeDollarSeparated(digits));
+                            int maxPrefix = Math.min(digits.length(), 24);
+                            for (int length = 1; length <= maxPrefix; length++) {
+                                String prefixTerm = encodeDollarSeparated(
+                                        digits.substring(0, length));
+                                if (indexTerms.add(prefixTerm)) {
+                                    prefixTerms++;
+                                    if (prefixTerms >= MAX_INDEX_PREFIX_TERMS) break;
+                                }
                             }
+                            if (prefixTerms >= MAX_INDEX_PREFIX_TERMS) break;
+                        }
+
+                        List<String> additions = new ArrayList<>();
+                        for (String term : indexTerms) {
+                            if (!originalIndex.contains(term)) additions.add(term);
                         }
                         if (additions.isEmpty()) {
                             logI("[INDEX] skipped duplicate extension, call=" + callNumber +
                                     ", nameLength=" + name.length() +
-                                    ", originalIndex=[" + originalIndex + "]");
+                                    ", prefixTerms=" + prefixTerms);
                             return;
                         }
 
                         String extension = join(additions, "|");
                         String result = originalIndex.isEmpty()
                                 ? extension : originalIndex + "|" + extension;
+                        boolean has74369Prefix = indexTerms.contains(
+                                encodeDollarSeparated("74369"));
+                        boolean has3848264Prefix = indexTerms.contains(
+                                encodeDollarSeparated("3848264"));
+                        if (name.contains("深圳") || name.contains("父皇") ||
+                                name.contains("王圳")) {
+                            logI("[INDEX-PREFIX] name=[" + name +
+                                    "], has74369=" + has74369Prefix +
+                                    ", has3848264=" + has3848264Prefix +
+                                    ", terms=" + indexTerms.size());
+                        }
                         logI("[INDEX] call=" + callNumber + ", nameLength=" + name.length() +
-                                ", originalIndex=[" + originalIndex +
-                                "], appendedPinyinIndex=[" + extension +
-                                "], resultLength=" + result.length());
+                                ", variantCount=" + digitsVariants.size() +
+                                ", prefixTerms=" + prefixTerms +
+                                ", indexTermCount=" + additions.size() +
+                                ", resultLength=" + result.length());
                         param.setResult(result);
                     } catch (Throwable t) {
                         logError("[INDEX] extension failed; original result preserved, call=" +
@@ -345,7 +377,9 @@ public final class GoogleDialerHook {
                             String traceQuery = (String) param.args[0];
                             if ("9264".equals(traceQuery) || "9436".equals(traceQuery) ||
                                     "942".equals(traceQuery) || "99".equals(traceQuery) ||
-                                    "7436".equals(traceQuery) || "74369".equals(traceQuery)) {
+                                    "7436".equals(traceQuery) || "74369".equals(traceQuery) ||
+                                    "3848".equals(traceQuery) || "38482".equals(traceQuery) ||
+                                    "384826".equals(traceQuery) || "3848264".equals(traceQuery)) {
                                 String traceName = (String) param.args[1];
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
                                         traceName + "], thread=" +
