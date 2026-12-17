@@ -3,6 +3,7 @@ package dev.chatgpt.chineset9dialer;
 import android.content.Context;
 import android.util.Log;
 import android.text.SpannableString;
+import android.widget.TextView;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Field;
@@ -15,6 +16,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Map;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -27,6 +30,9 @@ public final class GoogleDialerHook {
     private static final int MAX_T9_VARIANTS = 64;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
+    // Names accepted by the custom T9 scorer, keyed to the query that produced them.
+    private static final Map<String, String> HIGHLIGHT_QUERIES = new ConcurrentHashMap<>();
+    private static volatile String ACTIVE_HIGHLIGHT_QUERY;
     // Set only while the exact target contact is passing through the matcher caller chain.
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
@@ -48,6 +54,7 @@ public final class GoogleDialerHook {
         }
         installNameIndexHook(classLoader);
         installEnhancedNameHighlightHook(classLoader);
+        installTextViewHighlightHook();
         installNameMatcherHook(classLoader);
         installPipelineTraceHooks(classLoader);
         installResultListAccessHooks(classLoader);
@@ -126,6 +133,69 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[HIGHLIGHT] unable to install Google enhanced formatter hook", t);
         }
+    }
+
+    /**
+     * The target APK does not expose the AOSP EnhancedQueryBoldingUtil class under
+     * its expected runtime name. Apply spans at the final TextView binding boundary,
+     * but only for exact contact names that passed our custom T9 scorer.
+     */
+    private static void installTextViewHighlightHook() {
+        try {
+            Method setter = TextView.class.getDeclaredMethod(
+                    "setText", CharSequence.class, TextView.BufferType.class);
+            setter.setAccessible(true);
+            boolean installed = hookOnce(setter, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof TextView) || param.args == null ||
+                                param.args.length < 1 || !(param.args[0] instanceof CharSequence)) {
+                            return;
+                        }
+                        CharSequence original = (CharSequence) param.args[0];
+                        String name = original.toString();
+                        String query = HIGHLIGHT_QUERIES.get(name);
+                        if (query == null) return;
+                        TextView view = (TextView) param.thisObject;
+                        CharSequence highlighted = ChineseT9Hook.createGoogleHighlightedName(
+                                query, name, view.getContext(), original);
+                        if (highlighted != original) {
+                            param.args[0] = highlighted;
+                            logI("[HIGHLIGHT] applied at TextView.setText; query=[" +
+                                    query + "], name=[" + name + "]");
+                        }
+                    } catch (Throwable t) {
+                        logError("[HIGHLIGHT] TextView binding failed; native text preserved", t);
+                    }
+                }
+            });
+            logI("[HIGHLIGHT] TextView.setText hook " + (installed ? "installed" : "already installed"));
+        } catch (Throwable t) {
+            logError("[HIGHLIGHT] unable to install TextView.setText hook", t);
+        }
+    }
+
+    private static void rememberHighlightQuery(String query, String displayName) {
+        if (!isT9Query(query) || displayName == null || !containsHan(displayName)) return;
+        if (!query.equals(ACTIVE_HIGHLIGHT_QUERY)) {
+            synchronized (HIGHLIGHT_QUERIES) {
+                if (!query.equals(ACTIVE_HIGHLIGHT_QUERY)) {
+                    HIGHLIGHT_QUERIES.clear();
+                    ACTIVE_HIGHLIGHT_QUERY = query;
+                }
+            }
+        }
+        HIGHLIGHT_QUERIES.put(displayName, query);
+        StringBuilder hanOnly = new StringBuilder();
+        for (int i = 0; i < displayName.length();) {
+            int codePoint = displayName.codePointAt(i);
+            i += Character.charCount(codePoint);
+            if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
+                hanOnly.appendCodePoint(codePoint);
+            }
+        }
+        if (hanOnly.length() > 0) HIGHLIGHT_QUERIES.put(hanOnly.toString(), query);
     }
 
     private static void installNameIndexHook(ClassLoader classLoader) {
@@ -652,7 +722,8 @@ public final class GoogleDialerHook {
      * Trace the post-grouping score/filter helpers called from tlc.call().
      * In the target APK, tlc.call() invokes aeqm.h(...) repeatedly after
      * xkx.aE(...) has produced the grouped contact list. These hooks are
-     * conditional on the result-caller marker to avoid logging unrelated work.
+     * diagnostic logging is conditional on the result-caller marker; custom scoring
+     * itself must run for every query, not just the temporary trace queries.
      */
     private static void installResultScoringTraceHooks(ClassLoader classLoader) {
         try {
@@ -675,16 +746,18 @@ public final class GoogleDialerHook {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         String trace = RESULT_CALLER_TRACE.get();
-                        if (trace == null) return;
-                        logI("[RESULT-SCORE] BEFORE target=[" + trace +
-                                "], method=" + method.toGenericString() +
-                                ", args=[" + describeArgs(param.args, 1800) + "]");
+                        if (trace != null) {
+                            logI("[RESULT-SCORE] BEFORE target=[" + trace +
+                                    "], method=" + method.toGenericString() +
+                                    ", args=[" + describeArgs(param.args, 1800) + "]");
+                        }
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
+                        // Do not gate scoring on RESULT_CALLER_TRACE: that ThreadLocal is
+                        // diagnostic-only and is populated for only a few trace queries.
                         String trace = RESULT_CALLER_TRACE.get();
-                        if (trace == null) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
 
@@ -692,9 +765,9 @@ public final class GoogleDialerHook {
                         // Chinese T9 variants. In v8 we observed it return -1 for a
                         // contact that had already passed our Chinese T9 matcher and
                         // was present in xkx.aE()'s grouped result. A -1 is the
-                        // no-match sentinel, so promote only an exact custom T9 prefix
-                        // match to score 0 (the start-of-name match rank). Preserve all
-                        // native scores and all non-Chinese/non-T9 behavior.
+                        // no-match sentinel. Apply stable custom tiers instead of using
+                        // the per-name variant-list index: full pinyin=0, initials=1,
+                        // mixed full/initials=2. Preserve native nonnegative scores.
                         if ("i".equals(method.getName()) && result instanceof Integer &&
                                 ((Integer) result) < 0 && param.args != null &&
                                 param.args.length == 4 && param.args[0] instanceof Context &&
@@ -704,28 +777,16 @@ public final class GoogleDialerHook {
                             String query = (String) param.args[2];
                             if (containsHan(displayName) && isT9Query(query)) {
                                 try {
-                                    Set<String> variants = makeT9Variants(displayName, context);
-                                    String matched = null;
-                                    int customRank = -1;
-                                    int variantRank = 0;
-                                    for (String digits : variants) {
-                                        if (digits.startsWith(query)) {
-                                            matched = digits;
-                                            customRank = variantRank;
-                                            break;
-                                        }
-                                        variantRank++;
-                                    }
-                                    if (matched != null) {
-                                        // Preserve the generator's LinkedHashSet insertion
-                                        // order instead of flattening every custom match to
-                                        // the same score. Lower variant rank is preferred.
+                                    T9ScoreMatch match = findT9ScoreMatch(displayName, query, context);
+                                    if (match != null) {
+                                        int customRank = match.rank;
                                         param.setResult(customRank);
                                         result = customRank;
+                                        rememberHighlightQuery(query, displayName);
                                         logI("[RESULT-SCORE] OVERRIDE customT9=true, query=[" +
                                                 query + "], name=[" + displayName +
-                                                "], matchedPrefix=[" + matched +
-                                                "], variantRank=" + customRank +
+                                                "], matchedPrefix=[" + match.digits +
+                                                "], matchType=" + match.type +
                                                 ", native=-1, override=" + customRank);
                                     }
                                 } catch (Throwable t) {
@@ -733,10 +794,12 @@ public final class GoogleDialerHook {
                                 }
                             }
                         }
-                        logI("[RESULT-SCORE] AFTER target=[" + trace +
-                                "], method=" + method.toGenericString() +
-                                ", resultType=" + typeName(result) +
-                                ", result=[" + safeDescribe(result, 1000) + "]");
+                        if (trace != null) {
+                            logI("[RESULT-SCORE] AFTER target=[" + trace +
+                                    "], method=" + method.toGenericString() +
+                                    ", resultType=" + typeName(result) +
+                                    ", result=[" + safeDescribe(result, 1000) + "]");
+                        }
                     }
                 })) installed++;
             }
@@ -744,6 +807,88 @@ public final class GoogleDialerHook {
         } catch (Throwable t) {
             logError("[RESULT-SCORE] unable to hook aeqm.h/i", t);
         }
+    }
+
+    private static final class T9ScoreMatch {
+        final int rank;
+        final String type;
+        final String digits;
+        T9ScoreMatch(int rank, String type, String digits) {
+            this.rank = rank;
+            this.type = type;
+            this.digits = digits;
+        }
+    }
+
+    /** Rank full pinyin ahead of initials, and initials ahead of mixed forms. */
+    private static T9ScoreMatch findT9ScoreMatch(String name, String query, Context context) {
+        Set<String> variants = ChineseT9Hook.makePinyinVariants(name, context);
+        T9ScoreMatch fullMatch = null;
+        T9ScoreMatch initialsMatch = null;
+        T9ScoreMatch mixedMatch = null;
+        String compactFull = null;
+        String compactInitials = null;
+
+        for (String variant : variants) {
+            String normalized = variant.toLowerCase(Locale.ROOT);
+            if (!normalized.matches(".*\\s+.*")) {
+                String digits = toT9Digits(normalized);
+                if (digits != null && !digits.isEmpty()) {
+                    if (compactFull == null) compactFull = digits;
+                    else if (compactInitials == null) compactInitials = digits;
+                }
+                continue;
+            }
+
+            String[] words = normalized.split("[^a-z0-9]+");
+            List<String> wordDigits = new ArrayList<>();
+            for (String word : words) {
+                if (word.isEmpty()) continue;
+                String digits = toT9Digits(word);
+                if (digits != null && !digits.isEmpty()) wordDigits.add(digits);
+            }
+            if (wordDigits.isEmpty()) continue;
+
+            StringBuilder full = new StringBuilder();
+            StringBuilder initials = new StringBuilder();
+            for (String digits : wordDigits) {
+                full.append(digits);
+                initials.append(digits.charAt(0));
+            }
+            if (fullMatch == null && full.toString().startsWith(query)) {
+                fullMatch = new T9ScoreMatch(0, "full", full.toString());
+            }
+            if (initialsMatch == null && wordDigits.size() > 1 &&
+                    initials.toString().startsWith(query)) {
+                initialsMatch = new T9ScoreMatch(1, "initials", initials.toString());
+            }
+            if (mixedMatch == null && wordDigits.size() > 1) {
+                int variableWords = Math.min(wordDigits.size(), 6);
+                int combinations = 1 << variableWords;
+                for (int mask = 0; mask < combinations; mask++) {
+                    StringBuilder mixed = new StringBuilder();
+                    for (int i = 0; i < wordDigits.size(); i++) {
+                        String digits = wordDigits.get(i);
+                        boolean useFull = i < variableWords && (mask & (1 << i)) != 0;
+                        mixed.append(useFull ? digits : digits.charAt(0));
+                    }
+                    if (mixed.toString().startsWith(query)) {
+                        mixedMatch = new T9ScoreMatch(2, "mixed", mixed.toString());
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (fullMatch != null) return fullMatch;
+        if (compactFull != null && compactFull.startsWith(query)) {
+            return new T9ScoreMatch(0, "full", compactFull);
+        }
+        if (initialsMatch != null) return initialsMatch;
+        if (compactInitials != null && compactInitials.startsWith(query)) {
+            return new T9ScoreMatch(1, "initials", compactInitials);
+        }
+        return mixedMatch;
     }
 
     private static String describeObjectFields(Object object, int maxChars) {

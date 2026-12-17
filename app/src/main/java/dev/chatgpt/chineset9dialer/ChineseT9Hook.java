@@ -778,16 +778,40 @@ public final class ChineseT9Hook implements IXposedHookLoadPackage {
     private static PinyinT9Match matchesPinyinT9(
             Context context, String name, String query) throws Throwable {
         Method original = ORIGINAL_GENERATE_NAME_PREFIXES;
-        if (original == null) return null;
-        for (String variant : makePinyinVariants(name, context)) {
-            if (variant.isEmpty()) continue;
-            Object generated = XposedBridge.invokeOriginalMethod(
-                    original, null, new Object[]{context, variant});
-            if (!(generated instanceof ArrayList)) continue;
-            for (Object item : (ArrayList) generated) {
-                if (item instanceof String && ((String) item).startsWith(query)) {
-                    return new PinyinT9Match(variant, (String) item);
+        Set<String> variants = makePinyinVariants(name, context);
+        if (original != null) {
+            for (String variant : variants) {
+                if (variant.isEmpty()) continue;
+                Object generated = XposedBridge.invokeOriginalMethod(
+                        original, null, new Object[]{context, variant});
+                if (!(generated instanceof ArrayList)) continue;
+                for (Object item : (ArrayList) generated) {
+                    if (item instanceof String && ((String) item).startsWith(query)) {
+                        return new PinyinT9Match(variant, (String) item);
+                    }
                 }
+            }
+            return null;
+        }
+
+        // Google Dialer does not load the AOSP SmartDialPrefix generator. Build the
+        // digit candidate directly from our ICU + polyphonic pinyin variants instead.
+        for (String variant : variants) {
+            String compact = variant.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+            if (compact.isEmpty()) continue;
+            StringBuilder digits = new StringBuilder(compact.length());
+            boolean valid = true;
+            for (int i = 0; i < compact.length(); i++) {
+                char c = compact.charAt(i);
+                if (c >= '2' && c <= '9') digits.append(c);
+                else if (c >= 'a' && c <= 'z') {
+                    String mapped = pinyinToT9Digits(String.valueOf(c));
+                    if (mapped == null) { valid = false; break; }
+                    digits.append(mapped);
+                } else { valid = false; break; }
+            }
+            if (valid && digits.length() > 0 && digits.toString().startsWith(query)) {
+                return new PinyinT9Match(variant, digits.toString());
             }
         }
         return null;
