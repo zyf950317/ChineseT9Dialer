@@ -27,7 +27,6 @@ public final class GoogleDialerHook {
     private static final String TAG = "ChineseT9-Google";
     private static final String INDEX_CLASS = "aeqm";
     private static final String MATCHER_CLASS = "tkx";
-    private static final int MAX_T9_VARIANTS = 768;
     private static final int MAX_SYLLABLE_T9_VARIANTS = 256;
     private static final int MAX_MIXED_T9_VARIANTS = 128;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
@@ -345,12 +344,13 @@ public final class GoogleDialerHook {
                                 param.args[1] instanceof String) {
                             String traceQuery = (String) param.args[0];
                             if ("9264".equals(traceQuery) || "9436".equals(traceQuery) ||
-                                    "942".equals(traceQuery) || "99".equals(traceQuery)) {
+                                    "942".equals(traceQuery) || "99".equals(traceQuery) ||
+                                    "7436".equals(traceQuery) || "74369".equals(traceQuery)) {
                                 String traceName = (String) param.args[1];
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
                                         traceName + "], thread=" +
                                         Thread.currentThread().getName());
-                                if (traceName.contains("王圳")) {
+                                if (traceName.contains("王圳") || traceName.contains("深圳")) {
                                     PIPELINE_TRACE.set(traceQuery + " | " + traceName);
                                 }
                             }
@@ -393,6 +393,21 @@ public final class GoogleDialerHook {
                         }
 
                         Set<String> digitsVariants = makeT9Variants(name, (Context) param.args[2]);
+                        if (name.contains("深圳") && ("7436".equals(query) || "74369".equals(query))) {
+                            boolean hasMixedPrefix = false;
+                            String mixedCandidate = null;
+                            for (String candidate : digitsVariants) {
+                                if (candidate.startsWith("74369")) {
+                                    hasMixedPrefix = true;
+                                    mixedCandidate = candidate;
+                                    break;
+                                }
+                            }
+                            logI("[MIXED-DIAG] query=[" + query + "], name=[" + name +
+                                    "], variants=" + digitsVariants.size() +
+                                    ", has74369=" + hasMixedPrefix +
+                                    ", candidate=[" + mixedCandidate + "]");
+                        }
                         String hit = null;
                         for (String digits : digitsVariants) {
                             if (digits.startsWith(query)) {
@@ -479,7 +494,7 @@ public final class GoogleDialerHook {
                                     ", resultType=" + typeName(result) + resultSize +
                                     ", result=[" + resultText + "]");
                             if ("aipz".equals(typeName(result)) &&
-                                    resultText.contains("王圳")) {
+                                    (resultText.contains("王圳") || resultText.contains("深圳"))) {
                                 TRACED_RESULTS.add(result);
                                 logI("[RESULT-LIST] captured identity=" +
                                         System.identityHashCode(result) +
@@ -1044,7 +1059,7 @@ public final class GoogleDialerHook {
         }
     }
 
-    /** Uses the AOSP ICU + bundled-data readings, reserving capacity for polyphonic forms. */
+    /** Uses AOSP ICU + bundled readings; mixed-prefix candidates have an independent budget. */
     private static Set<String> makeT9Variants(String name, Context context) {
         Set<String> output = new LinkedHashSet<>();
         Set<String> pinyinVariants = ChineseT9Hook.makePinyinVariants(name, context);
@@ -1084,20 +1099,18 @@ public final class GoogleDialerHook {
         int syllableAdded = 0;
         for (List<String> words : syllableSources) {
             for (String digits : words) {
-                if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS ||
-                        output.size() >= MAX_T9_VARIANTS) break;
+                if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS) break;
                 int before = output.size();
                 addValidVariant(output, digits);
                 if (output.size() > before) syllableAdded++;
             }
-            if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS ||
-                    output.size() >= MAX_T9_VARIANTS) break;
+            if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS) break;
         }
 
         // Pass three: add a bounded set of mixed full/initial combinations last.
         int mixedAdded = 0;
         for (List<String> words : mixedSources) {
-            if (mixedAdded >= MAX_MIXED_T9_VARIANTS || output.size() >= MAX_T9_VARIANTS) break;
+            if (mixedAdded >= MAX_MIXED_T9_VARIANTS) break;
             mixedAdded += addWordCombinations(
                     words, output, MAX_MIXED_T9_VARIANTS - mixedAdded);
         }
@@ -1110,7 +1123,7 @@ public final class GoogleDialerHook {
         int before = output.size();
         int variableWords = Math.min(words.size(), 6);
         int combinations = 1 << variableWords;
-        for (int mask = 0; mask < combinations && output.size() < MAX_T9_VARIANTS; mask++) {
+        for (int mask = 0; mask < combinations; mask++) {
             if (output.size() - before >= maxNewVariants) break;
             StringBuilder candidate = new StringBuilder();
             for (int i = 0; i < words.size(); i++) {

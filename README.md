@@ -2,16 +2,16 @@
 
 目标应用：`com.android.dialer`、`com.google.android.dialer`  
 分析基准：AOSP Dialer 470-12.3.7.0；Google Dialer `247.0.1016877637`  
-模块版本：0.1.0（v12 实验性源码；尚未在设备上验证）
+模块版本：0.1.0（v13 实验性源码；尚未在设备上验证）
 
-## v12 Google Dialer 修正
+## v13 Google Dialer 修正
 
 本版本基于 v11，针对 `247.0.1016877637` 的 APK 结构和 `LSPosed_20261217_202052.zip` 日志进行修改：
 
 - 保留已验证的 `tkx.f(String, String, Context)` 中文匹配 Hook 和 `aeqm.j(Context, String)` 索引扩展。
 - 修复评分 Hook 被诊断用 `ThreadLocal` 限制的问题：现在对所有 T9 查询执行中文候选评分，不再只对少数临时追踪查询生效。
 - 自定义评分按匹配类型分级：全拼 `0`、首字母 `1`、全拼/首字母混合 `2`，保留 Google 原生非负评分。
-- 本次日志证明 `99` 已在 `tkx.f` 中匹配到王圳，生成前缀 `992632`，且评分 Hook 将原生 `-1` 改为 `1`；但最终列表仍未显示，v12 将 `99` 加入结果链路追踪，以便定位评分后的过滤/分组环节。
+- 本次日志证明 `99` 已在 `tkx.f` 中匹配到王圳，生成前缀 `992632`，且评分 Hook 将原生 `-1` 改为 `1`；但最终列表仍未显示，v13 将 `99` 加入结果链路追踪，以便定位评分后的过滤/分组环节。
 - 修正 Google 候选生成的 64 项上限问题：先遍历所有 ICU/多音字读音的全拼和首字母，再加入独立受限的音节项和混合组合，避免普通姓名组合先占满候选预算而挤掉多音字读音。
 - Google 分支继续复用 AOSP 的 `ChineseT9Hook.makePinyinVariants()` 和 `pinyin-data.txt`；日志已确认 Google 进程成功加载 44,440 条单字读音数据。
 - 高亮查询映射不再因并发的中间数字前缀（例如 `9` 与 `99`）而整表清空；同时扩展 TextView 的 `setText(CharSequence, …)` 重载覆盖，并增加王圳高亮诊断日志。
@@ -75,3 +75,8 @@ gradle :app:assembleDebug
 Xposed API 以 `compileOnly` 方式声明，不会被打包进模块 APK。
 
 本模块仍使用旧版 Xposed API 82。建议作用域通过 Manifest 的 `xposedscope` 元数据声明，同时保留 `META-INF/xposed/scope.list`；推荐应用为 `com.android.dialer` 和 `com.google.android.dialer`。LSPosed 中仍需由用户确认/启用作用域。
+
+
+## v13 mixed-prefix fix
+
+Mixed full-pinyin/initials candidates now have an independent budget and are not blocked when full/initials variants exceed the general variant threshold. Added targeted diagnostics for Shenzhen mixed query 74369.
