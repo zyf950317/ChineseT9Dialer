@@ -437,7 +437,7 @@ public final class GoogleDialerHook {
                             rememberHighlightQuery(query, name);
                             logI("[MATCHER] call=" + callNumber + ", query=[" + query +
                                     "], name=[" + name + "], native=false, custom=matched" +
-                                    ", matchType=" + match.type + ", t9Prefix=[" + match.digits + "]);
+                                                                        ", matchType=" + match.type + ", t9Prefix=[" + match.digits + "]");
                             param.setResult(true);
                         } else {
                             logI("[MATCHER] call=" + callNumber + ", query=[" + query +
