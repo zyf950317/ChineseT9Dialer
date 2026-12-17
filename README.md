@@ -2,19 +2,22 @@
 
 目标应用：`com.android.dialer`、`com.google.android.dialer`  
 分析基准：AOSP Dialer 470-12.3.7.0；Google Dialer `247.0.1016877637`  
-模块版本：0.1.0（v11 实验性源码；尚未在设备上验证）
+模块版本：0.1.0（v12 实验性源码；尚未在设备上验证）
 
-## v11 Google Dialer 修正
+## v12 Google Dialer 修正
 
-本版本基于 v10-buildfix，针对 `247.0.1016877637` 的 APK 结构和 `LSPosed_20261216_152741.zip` 日志进行修改：
+本版本基于 v11，针对 `247.0.1016877637` 的 APK 结构和 `LSPosed_20261217_202052.zip` 日志进行修改：
 
 - 保留已验证的 `tkx.f(String, String, Context)` 中文匹配 Hook 和 `aeqm.j(Context, String)` 索引扩展。
 - 修复评分 Hook 被诊断用 `ThreadLocal` 限制的问题：现在对所有 T9 查询执行中文候选评分，不再只对少数临时追踪查询生效。
 - 自定义评分按匹配类型分级：全拼 `0`、首字母 `1`、全拼/首字母混合 `2`，保留 Google 原生非负评分。
-- 运行日志已证明 `99` 能在 `tkx.f` 中匹配到王圳，生成前缀 `992632`；本版让该匹配继续进入评分阶段。
+- 本次日志证明 `99` 已在 `tkx.f` 中匹配到王圳，生成前缀 `992632`，且评分 Hook 将原生 `-1` 改为 `1`；但最终列表仍未显示，v12 将 `99` 加入结果链路追踪，以便定位评分后的过滤/分组环节。
+- 修正 Google 候选生成的 64 项上限问题：先遍历所有 ICU/多音字读音的全拼和首字母，再加入独立受限的音节项和混合组合，避免普通姓名组合先占满候选预算而挤掉多音字读音。
+- Google 分支继续复用 AOSP 的 `ChineseT9Hook.makePinyinVariants()` 和 `pinyin-data.txt`；日志已确认 Google 进程成功加载 44,440 条单字读音数据。
+- 高亮查询映射不再因并发的中间数字前缀（例如 `9` 与 `99`）而整表清空；同时扩展 TextView 的 `setText(CharSequence, …)` 重载覆盖，并增加王圳高亮诊断日志。
 - 原预期的 Google enhanced formatter 类在本次运行日志中未能通过 ClassLoader 加载；新增 `TextView.setText` 末端高亮 Hook，并使高亮拼音匹配不再依赖 AOSP 的 `SmartDialPrefix` 方法。
 
-**注意：** 本版只是针对已定位问题的源码修正。当前环境没有 Android SDK/Gradle，未完成 Gradle 编译，也没有在手机上验证 `99` 的最终结果列表和高亮显示；请先通过 GitHub Actions 构建成功后再安装测试。
+**注意：** 本版是实验性源码修正和诊断版本。当前环境没有 Android SDK/Gradle，未完成 Gradle 编译，也没有在手机上验证 `99` 的最终结果列表、高亮显示及多音字检索；请先通过 GitHub Actions 构建成功后再安装测试。
 
 ## 目前实现方式
 
@@ -48,7 +51,7 @@ Hook：
 
 1. 这是针对该 APK 结构的实验性 Hook 源码，不是已验证可安装的成品 APK。
 2. 多音字采用“保留 ICU 默认读音 + 增加单字数据文件中的其他读音”的策略，支持姓名任意位置的多音字候选；当前尚未整合词组上下文读音。
-3. Google Dialer 分支仍使用此前分析得到的混淆类名，尚未在当前 Google Dialer APK 上重新确认 Hook 链路，不能视为已支持。
+3. Google Dialer 分支仍使用此前分析得到的混淆类名；本次日志证明匹配和评分 Hook 已运行，但 `99` 的最终列表阶段尚未定位完成，不能视为完整支持。
 4. 本次运行环境没有 Android SDK/Gradle 构建环境，无法在这里可靠产出已编译 APK。请不要把源码 ZIP 当成可安装模块。
 5. `generateNamePrefixes` 的方法签名已从用户提供的 APK DEX 方法表中确认；实际运行仍需在目标 ROM/拨号器上验证索引更新、查询命中及性能。
 

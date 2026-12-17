@@ -27,12 +27,13 @@ public final class GoogleDialerHook {
     private static final String TAG = "ChineseT9-Google";
     private static final String INDEX_CLASS = "aeqm";
     private static final String MATCHER_CLASS = "tkx";
-    private static final int MAX_T9_VARIANTS = 64;
+    private static final int MAX_T9_VARIANTS = 768;
+    private static final int MAX_SYLLABLE_T9_VARIANTS = 256;
+    private static final int MAX_MIXED_T9_VARIANTS = 128;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
     // Names accepted by the custom T9 scorer, keyed to the query that produced them.
     private static final Map<String, String> HIGHLIGHT_QUERIES = new ConcurrentHashMap<>();
-    private static volatile String ACTIVE_HIGHLIGHT_QUERY;
     // Set only while the exact target contact is passing through the matcher caller chain.
     private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
     private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
@@ -142,50 +143,79 @@ public final class GoogleDialerHook {
      */
     private static void installTextViewHighlightHook() {
         try {
-            Method setter = TextView.class.getDeclaredMethod(
-                    "setText", CharSequence.class, TextView.BufferType.class);
-            setter.setAccessible(true);
-            boolean installed = hookOnce(setter, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        if (!(param.thisObject instanceof TextView) || param.args == null ||
-                                param.args.length < 1 || !(param.args[0] instanceof CharSequence)) {
-                            return;
+            int installed = 0;
+            for (Method setter : TextView.class.getDeclaredMethods()) {
+                if (!"setText".equals(setter.getName())) continue;
+                Class<?>[] parameterTypes = setter.getParameterTypes();
+                if (parameterTypes.length == 0 ||
+                        !CharSequence.class.isAssignableFrom(parameterTypes[0])) continue;
+                setter.setAccessible(true);
+                if (hookOnce(setter, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof TextView) || param.args == null ||
+                                    param.args.length < 1 || !(param.args[0] instanceof CharSequence)) {
+                                return;
+                            }
+                            CharSequence original = (CharSequence) param.args[0];
+                            String displayText = original.toString();
+                            if (!containsHan(displayText)) return;
+                            String query = HIGHLIGHT_QUERIES.get(displayText);
+                            if (query == null) {
+                                String hanOnly = extractHan(displayText);
+                                query = HIGHLIGHT_QUERIES.get(hanOnly);
+                            }
+                            if (query == null) {
+                                if (displayText.contains("王圳")) {
+                                    logI("[HIGHLIGHT] TextView text seen but no query mapping; text=[" +
+                                            displayText + "], viewId=" +
+                                            ((TextView) param.thisObject).getId());
+                                }
+                                return;
+                            }
+                            TextView view = (TextView) param.thisObject;
+                            CharSequence highlighted = ChineseT9Hook.createGoogleHighlightedName(
+                                    query, displayText, view.getContext(), original);
+                            if (highlighted != original) {
+                                param.args[0] = highlighted;
+                                logI("[HIGHLIGHT] applied at TextView." + setter.toGenericString() +
+                                        "; query=[" + query + "], name=[" + displayText + "]");
+                            } else if (displayText.contains("王圳")) {
+                                logI("[HIGHLIGHT] mapping found but no spans produced; query=[" +
+                                        query + "], name=[" + displayText + "]");
+                            }
+                        } catch (Throwable t) {
+                            logError("[HIGHLIGHT] TextView binding failed; native text preserved", t);
                         }
-                        CharSequence original = (CharSequence) param.args[0];
-                        String name = original.toString();
-                        String query = HIGHLIGHT_QUERIES.get(name);
-                        if (query == null) return;
-                        TextView view = (TextView) param.thisObject;
-                        CharSequence highlighted = ChineseT9Hook.createGoogleHighlightedName(
-                                query, name, view.getContext(), original);
-                        if (highlighted != original) {
-                            param.args[0] = highlighted;
-                            logI("[HIGHLIGHT] applied at TextView.setText; query=[" +
-                                    query + "], name=[" + name + "]");
-                        }
-                    } catch (Throwable t) {
-                        logError("[HIGHLIGHT] TextView binding failed; native text preserved", t);
                     }
-                }
-            });
-            logI("[HIGHLIGHT] TextView.setText hook " + (installed ? "installed" : "already installed"));
+                })) installed++;
+            }
+            logI("[HIGHLIGHT] TextView.setText CharSequence hooks installed=" + installed);
         } catch (Throwable t) {
-            logError("[HIGHLIGHT] unable to install TextView.setText hook", t);
+            logError("[HIGHLIGHT] unable to install TextView.setText hooks", t);
         }
+    }
+
+    private static String extractHan(String value) {
+        if (value == null || value.isEmpty()) return "";
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < value.length();) {
+            int codePoint = value.codePointAt(i);
+            i += Character.charCount(codePoint);
+            if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN) {
+                result.appendCodePoint(codePoint);
+            }
+        }
+        return result.toString();
     }
 
     private static void rememberHighlightQuery(String query, String displayName) {
         if (!isT9Query(query) || displayName == null || !containsHan(displayName)) return;
-        if (!query.equals(ACTIVE_HIGHLIGHT_QUERY)) {
-            synchronized (HIGHLIGHT_QUERIES) {
-                if (!query.equals(ACTIVE_HIGHLIGHT_QUERY)) {
-                    HIGHLIGHT_QUERIES.clear();
-                    ACTIVE_HIGHLIGHT_QUERY = query;
-                }
-            }
-        }
+        // Google runs overlapping searches for intermediate dialpad prefixes (for
+        // example "9" and "99") on worker threads. Clearing this map whenever a
+        // different prefix is scored races those workers and can erase the mapping
+        // before the corresponding TextView is bound. Keep per-name mappings instead.
         HIGHLIGHT_QUERIES.put(displayName, query);
         StringBuilder hanOnly = new StringBuilder();
         for (int i = 0; i < displayName.length();) {
@@ -315,7 +345,7 @@ public final class GoogleDialerHook {
                                 param.args[1] instanceof String) {
                             String traceQuery = (String) param.args[0];
                             if ("9264".equals(traceQuery) || "9436".equals(traceQuery) ||
-                                    "942".equals(traceQuery)) {
+                                    "942".equals(traceQuery) || "99".equals(traceQuery)) {
                                 String traceName = (String) param.args[1];
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
                                         traceName + "], thread=" +
@@ -1014,12 +1044,18 @@ public final class GoogleDialerHook {
         }
     }
 
-    /** Uses the same ICU + bundled-data pinyin variants as the AOSP branch. */
+    /** Uses the AOSP ICU + bundled-data readings, reserving capacity for polyphonic forms. */
     private static Set<String> makeT9Variants(String name, Context context) {
         Set<String> output = new LinkedHashSet<>();
         Set<String> pinyinVariants = ChineseT9Hook.makePinyinVariants(name, context);
+        List<List<String>> mixedSources = new ArrayList<>();
+        List<List<String>> syllableSources = new ArrayList<>();
+
+        // Pass one: emit full pinyin and initials for EVERY reading first. This is
+        // deliberately separate from syllable and mixed candidates so a long name
+        // cannot consume the budget before later polyphonic pronunciations are added.
         for (String variant : pinyinVariants) {
-            String normalizedVariant = variant.toLowerCase(Locale.ROOT);
+            String normalizedVariant = variant.toLowerCase(Locale.ROOT).trim();
             String[] words = normalizedVariant.split("[^a-z0-9]+");
             List<String> wordDigits = new ArrayList<>();
             for (String word : words) {
@@ -1036,28 +1072,46 @@ public final class GoogleDialerHook {
                 initials.append(word.charAt(0));
             }
             addValidVariant(output, full.toString());
+            if (wordDigits.size() > 1) addValidVariant(output, initials.toString());
 
-            // The spaced variant carries explicit pinyin syllable boundaries (e.g. "zhang san").
-            String trimmedVariant = normalizedVariant.trim();
-            if (trimmedVariant.matches(".*\\s+.*")) {
-                for (String syllable : trimmedVariant.split("\\s+")) {
-                    addValidVariant(output, toT9Digits(syllable));
-                }
+            if (normalizedVariant.matches(".*\\s+.*")) {
+                if (wordDigits.size() > 1) mixedSources.add(wordDigits);
+                syllableSources.add(wordDigits);
             }
+        }
 
-            if (wordDigits.size() > 1) {
-                addValidVariant(output, initials.toString());
-                addWordCombinations(wordDigits, output);
+        // Pass two: preserve individual syllable tokens, but cap them independently.
+        int syllableAdded = 0;
+        for (List<String> words : syllableSources) {
+            for (String digits : words) {
+                if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS ||
+                        output.size() >= MAX_T9_VARIANTS) break;
+                int before = output.size();
+                addValidVariant(output, digits);
+                if (output.size() > before) syllableAdded++;
             }
-            if (output.size() >= MAX_T9_VARIANTS) break;
+            if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS ||
+                    output.size() >= MAX_T9_VARIANTS) break;
+        }
+
+        // Pass three: add a bounded set of mixed full/initial combinations last.
+        int mixedAdded = 0;
+        for (List<String> words : mixedSources) {
+            if (mixedAdded >= MAX_MIXED_T9_VARIANTS || output.size() >= MAX_T9_VARIANTS) break;
+            mixedAdded += addWordCombinations(
+                    words, output, MAX_MIXED_T9_VARIANTS - mixedAdded);
         }
         return output;
     }
 
-    private static void addWordCombinations(List<String> words, Set<String> output) {
+    private static int addWordCombinations(
+            List<String> words, Set<String> output, int maxNewVariants) {
+        if (maxNewVariants <= 0) return 0;
+        int before = output.size();
         int variableWords = Math.min(words.size(), 6);
         int combinations = 1 << variableWords;
         for (int mask = 0; mask < combinations && output.size() < MAX_T9_VARIANTS; mask++) {
+            if (output.size() - before >= maxNewVariants) break;
             StringBuilder candidate = new StringBuilder();
             for (int i = 0; i < words.size(); i++) {
                 String word = words.get(i);
@@ -1066,6 +1120,7 @@ public final class GoogleDialerHook {
             }
             addValidVariant(output, candidate.toString());
         }
+        return output.size() - before;
     }
 
     private static void addValidVariant(Set<String> output, String digits) {
