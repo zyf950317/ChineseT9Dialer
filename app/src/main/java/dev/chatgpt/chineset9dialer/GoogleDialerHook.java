@@ -426,39 +426,24 @@ public final class GoogleDialerHook {
                             return;
                         }
 
-                        Set<String> digitsVariants = makeT9Variants(name, (Context) param.args[2]);
-                        if (name.contains("深圳") && ("7436".equals(query) || "74369".equals(query))) {
-                            boolean hasMixedPrefix = false;
-                            String mixedCandidate = null;
-                            for (String candidate : digitsVariants) {
-                                if (candidate.startsWith("74369")) {
-                                    hasMixedPrefix = true;
-                                    mixedCandidate = candidate;
-                                    break;
-                                }
-                            }
-                            logI("[MIXED-DIAG] query=[" + query + "], name=[" + name +
-                                    "], variants=" + digitsVariants.size() +
-                                    ", has74369=" + hasMixedPrefix +
-                                    ", candidate=[" + mixedCandidate + "]");
-                        }
-                        String hit = null;
-                        for (String digits : digitsVariants) {
-                            if (digits.startsWith(query)) {
-                                hit = digits;
-                                break;
-                            }
-                        }
-                        if (hit != null) {
+                        // Use the same canonical matcher as the result scorer. Previously
+                        // this hook used makeT9Variants() while the scorer independently
+                        // used findT9ScoreMatch(); the two candidate builders could disagree,
+                        // allowing a contact into Google's candidate list that the scorer
+                        // immediately rejected (or excluding a valid mixed/initial match).
+                        T9ScoreMatch match = findT9ScoreMatch(
+                                name, query, (Context) param.args[2]);
+                        if (match != null) {
+                            rememberHighlightQuery(query, name);
                             logI("[MATCHER] call=" + callNumber + ", query=[" + query +
-                                    "], nameLength=" + name.length() +
-                                    ", native=false, custom=matched, t9Prefix=[" + hit + "]");
+                                    "], name=[" + name + "], native=false, custom=matched" +
+                                    ", matchType=" + match.type + ", t9Prefix=[" + match.digits + "]);
                             param.setResult(true);
                         } else {
                             logI("[MATCHER] call=" + callNumber + ", query=[" + query +
-                                    "], nameLength=" + name.length() +
-                                    ", native=false, custom=no-match");
+                                    "], name=[" + name + "], native=false, custom=no-match");
                         }
+
                     } catch (Throwable t) {
                         logError("[MATCHER] custom matching failed; native result preserved, call=" +
                                 callNumber, t);
