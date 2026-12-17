@@ -94,3 +94,11 @@ Google Dialer's candidate lookup can reject a contact before the custom matcher 
 - Non-Han contacts and Chinese contacts without a custom T9 hit retain Google's native score.
 - Added `NO-CUSTOM-HIT` diagnostics to distinguish a score invocation with no custom candidate from a missing score invocation.
 - This is a source-level change; build and device validation are still required.
+
+
+## v16 result-consumer diagnostics
+
+- Extend result-list tracking beyond 王圳 to 深圳, 父皇, and 嘉业物业.
+- Trace `aipz.get()` reads for these contacts, then follow the exact list identity through `tgd.apply` and `xkx.aE`.
+- This addresses a diagnostic blind spot: previous hooks tracked Shenzhen in some list-return paths but only set the consumer marker when an item contained 王圳.
+- No speculative cache-clearing behavior is introduced. The new logs should establish whether results are transformed, consumed, or omitted after the list is built.

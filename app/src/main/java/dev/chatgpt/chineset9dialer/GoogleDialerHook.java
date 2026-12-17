@@ -384,7 +384,7 @@ public final class GoogleDialerHook {
                                 logI("[TRACE] query=[" + traceQuery + "], name=[" +
                                         traceName + "], thread=" +
                                         Thread.currentThread().getName());
-                                if (traceName.contains("王圳") || traceName.contains("深圳")) {
+                                if (isTraceContact(traceName)) {
                                     PIPELINE_TRACE.set(traceQuery + " | " + traceName);
                                 }
                             }
@@ -553,9 +553,16 @@ public final class GoogleDialerHook {
 
     /**
      * aipz is the immutable list returned by the Google Dialer search pipeline.
-     * Observe reads from the exact instance that contains 王圳 to identify the
-     * adapter/consumer that receives and enumerates the matching contacts.
+     * Observe reads from the exact instance containing any named test contact
+     * (Wang Zhen, Shenzhen contacts, Father Huang, or Jiaye Property) so that
+     * the adapter/consumer path is traced for all reported examples.
      */
+    private static boolean isTraceContact(String value) {
+        if (value == null) return false;
+        return value.contains("王圳") || value.contains("深圳") ||
+                value.contains("父皇") || value.contains("嘉业物业");
+    }
+
     private static void installResultListAccessHooks(ClassLoader classLoader) {
         try {
             Class<?> listClass = Class.forName("aipz", false, classLoader);
@@ -593,8 +600,8 @@ public final class GoogleDialerHook {
                                     ", item=[" + itemText + "], caller=[" + stack + "]");
                             // get() is called from inside tgd.apply while it enumerates aipz.
                             // Preserve a marker on this same thread until tgd.apply returns.
-                            if (itemText.contains("王圳")) {
-                                String marker = "王圳; listIdentity=" +
+                            if (isTraceContact(itemText)) {
+                                String marker = itemText.substring(0, Math.min(itemText.length(), 48)) + "; listIdentity=" +
                                         System.identityHashCode(param.thisObject) +
                                         "; index=" +
                                         (param.args != null && param.args.length > 0 ? param.args[0] : "?");
@@ -649,7 +656,7 @@ public final class GoogleDialerHook {
                         boolean trackedOutput = false;
                         int outputIdentity = 0;
                         if (output != null && "aipz".equals(typeName(output)) &&
-                                outputText.contains("王圳")) {
+                                isTraceContact(outputText)) {
                             TRACED_RESULTS.add(output);
                             trackedOutput = true;
                             outputIdentity = System.identityHashCode(output);
@@ -715,7 +722,7 @@ public final class GoogleDialerHook {
                         try { result = param.getResult(); } catch (Throwable ignored) { }
                         String resultText = safeDescribe(result, 4200);
                         boolean tracked = result != null && "aipz".equals(typeName(result)) &&
-                                resultText.contains("王圳");
+                                isTraceContact(resultText);
                         if (tracked) TRACED_RESULTS.add(result);
                         logI("[RESULT-CONSUMER] AFTER target=[" + trace +
                                 "], method=" + method.toGenericString() +
