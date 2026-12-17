@@ -85,3 +85,12 @@ Mixed full-pinyin/initials candidates now have an independent budget and are not
 ## v14 progressive-index fix
 
 Google Dialer's candidate lookup can reject a contact before the custom matcher is called if the requested digit prefix is not present as an independent index token. The name index now adds dollar-encoded progressive prefixes (up to 24 digits per variant, with a 1024 unique-prefix budget) alongside complete T9 variants. This specifically targets disappearing results after additional digits, including 7436 -> 74369 and 38482 -> 3848264. Added index diagnostics for Shenzhen, Fuhuang, and Wang Zhen, and expanded result-pipeline trace queries.
+
+
+## v15 Google Dialer scoring consistency
+
+- The Google Dialer custom Chinese-T9 score is now applied whenever the custom scorer recognizes a Han contact/query pair, even if Google's native score is non-negative.
+- Custom tiers remain: full pinyin (0), initials (1), mixed full/initials (2).
+- Non-Han contacts and Chinese contacts without a custom T9 hit retain Google's native score.
+- Added `NO-CUSTOM-HIT` diagnostics to distinguish a score invocation with no custom candidate from a missing score invocation.
+- This is a source-level change; build and device validation are still required.

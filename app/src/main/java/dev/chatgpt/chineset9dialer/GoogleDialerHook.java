@@ -841,19 +841,22 @@ public final class GoogleDialerHook {
                         try { result = param.getResult(); } catch (Throwable ignored) { }
 
                         // Google Dialer's native scorer does not know about the custom
-                        // Chinese T9 variants. In v8 we observed it return -1 for a
-                        // contact that had already passed our Chinese T9 matcher and
-                        // was present in xkx.aE()'s grouped result. A -1 is the
-                        // no-match sentinel. Apply stable custom tiers instead of using
-                        // the per-name variant-list index: full pinyin=0, initials=1,
-                        // mixed full/initials=2. Preserve native nonnegative scores.
+                        // Chinese T9 variants. Apply our stable Chinese-name tiers whenever
+                        // the custom matcher recognizes the query, not only when Google's
+                        // score is negative. Otherwise a native nonnegative score can leave
+                        // initials/mixed matches inconsistently ranked against full pinyin.
+                        // Tiers: full pinyin=0, initials=1, mixed full/initials=2.
+                        // Non-Han names and Chinese names with no custom T9 hit retain
+                        // Google's native score unchanged.
                         if ("i".equals(method.getName()) && result instanceof Integer &&
-                                ((Integer) result) < 0 && param.args != null &&
-                                param.args.length == 4 && param.args[0] instanceof Context &&
-                                param.args[1] instanceof String && param.args[2] instanceof String) {
+                                param.args != null && param.args.length == 4 &&
+                                param.args[0] instanceof Context &&
+                                param.args[1] instanceof String &&
+                                param.args[2] instanceof String) {
                             Context context = (Context) param.args[0];
                             String displayName = (String) param.args[1];
                             String query = (String) param.args[2];
+                            int nativeScore = ((Integer) result).intValue();
                             if (containsHan(displayName) && isT9Query(query)) {
                                 try {
                                     T9ScoreMatch match = findT9ScoreMatch(displayName, query, context);
@@ -866,7 +869,11 @@ public final class GoogleDialerHook {
                                                 query + "], name=[" + displayName +
                                                 "], matchedPrefix=[" + match.digits +
                                                 "], matchType=" + match.type +
-                                                ", native=-1, override=" + customRank);
+                                                ", native=" + nativeScore + ", override=" + customRank);
+                                    } else if (displayName.length() <= 48) {
+                                        logI("[RESULT-SCORE] NO-CUSTOM-HIT query=[" + query +
+                                                "], name=[" + displayName +
+                                                "], native=" + nativeScore);
                                     }
                                 } catch (Throwable t) {
                                     logError("[RESULT-SCORE] custom score override failed; native score preserved", t);
