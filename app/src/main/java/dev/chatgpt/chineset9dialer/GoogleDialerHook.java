@@ -27,8 +27,6 @@ public final class GoogleDialerHook {
     private static final String TAG = "ChineseT9-Google";
     private static final String INDEX_CLASS = "aeqm";
     private static final String MATCHER_CLASS = "tkx";
-    private static final int MAX_SYLLABLE_T9_VARIANTS = 256;
-    private static final int MAX_MIXED_T9_VARIANTS = 128;
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
     // Names accepted by the custom T9 scorer, keyed to the query that produced them.
@@ -835,22 +833,51 @@ public final class GoogleDialerHook {
         }
     }
 
-    /** Rank full pinyin ahead of initials, and initials ahead of mixed forms. */
+    /**
+     * Match Google Dialer names using the same token-prefix rules as AOSP
+     * SmartDialPrefix.generateNamePrefixes().
+     *
+     * AOSP indexes every suffix-token combination (last token, previous+last,
+     * ... full name), then adds initial+suffix combinations. The previous
+     * Google-only implementation instead tried a small set of whole-name
+     * masks; it could not match a later token by itself (e.g. 9436 for
+     * "wang zhen") and did not reproduce AOSP's first/last-token initial rules.
+     */
     private static T9ScoreMatch findT9ScoreMatch(String name, String query, Context context) {
         Set<String> variants = ChineseT9Hook.makePinyinVariants(name, context);
-        T9ScoreMatch fullMatch = null;
-        T9ScoreMatch initialsMatch = null;
-        T9ScoreMatch mixedMatch = null;
-        String compactFull = null;
-        String compactInitials = null;
+        T9ScoreMatch bestFullMatch = null;
+        T9ScoreMatch bestInitialsMatch = null;
+        T9ScoreMatch bestMixedMatch = null;
+        Set<String> compactInitialForms = new LinkedHashSet<>();
+        for (String variant : variants) {
+            if (variant == null) continue;
+            String normalized = variant.toLowerCase(Locale.ROOT).trim();
+            if (!normalized.matches(".*\\s+.*")) continue;
+            String[] words = normalized.split("[^a-z0-9]+");
+            StringBuilder initials = new StringBuilder();
+            for (String word : words) {
+                if (word.isEmpty()) continue;
+                String digits = toT9Digits(word);
+                if (digits != null && !digits.isEmpty()) initials.append(digits.charAt(0));
+            }
+            if (initials.length() > 0) compactInitialForms.add(initials.toString());
+        }
 
         for (String variant : variants) {
-            String normalized = variant.toLowerCase(Locale.ROOT);
+            if (variant == null || variant.isEmpty()) continue;
+            String normalized = variant.toLowerCase(Locale.ROOT).trim();
+            if (normalized.isEmpty()) continue;
+
             if (!normalized.matches(".*\\s+.*")) {
                 String digits = toT9Digits(normalized);
-                if (digits != null && !digits.isEmpty()) {
-                    if (compactFull == null) compactFull = digits;
-                    else if (compactInitials == null) compactInitials = digits;
+                if (digits != null && !digits.isEmpty() && digits.startsWith(query)) {
+                    if (compactInitialForms.contains(digits)) {
+                        if (bestInitialsMatch == null) {
+                            bestInitialsMatch = new T9ScoreMatch(1, "initials", digits);
+                        }
+                    } else if (bestFullMatch == null) {
+                        bestFullMatch = new T9ScoreMatch(0, "full", digits);
+                    }
                 }
                 continue;
             }
@@ -864,46 +891,60 @@ public final class GoogleDialerHook {
             }
             if (wordDigits.isEmpty()) continue;
 
-            StringBuilder full = new StringBuilder();
-            StringBuilder initials = new StringBuilder();
-            for (String digits : wordDigits) {
-                full.append(digits);
-                initials.append(digits.charAt(0));
-            }
-            if (fullMatch == null && full.toString().startsWith(query)) {
-                fullMatch = new T9ScoreMatch(0, "full", full.toString());
-            }
-            if (initialsMatch == null && wordDigits.size() > 1 &&
-                    initials.toString().startsWith(query)) {
-                initialsMatch = new T9ScoreMatch(1, "initials", initials.toString());
-            }
-            if (mixedMatch == null && wordDigits.size() > 1) {
-                int variableWords = Math.min(wordDigits.size(), 6);
-                int combinations = 1 << variableWords;
-                for (int mask = 0; mask < combinations; mask++) {
-                    StringBuilder mixed = new StringBuilder();
-                    for (int i = 0; i < wordDigits.size(); i++) {
-                        String digits = wordDigits.get(i);
-                        boolean useFull = i < variableWords && (mask & (1 << i)) != 0;
-                        mixed.append(useFull ? digits : digits.charAt(0));
+            // Port of AOSP SmartDialPrefix.generateNamePrefixes():
+            // 1) all continuous full-token suffix combinations;
+            // 2) initials from the first two and last two tokens combined
+            //    with those suffix combinations.
+            List<String> aospPrefixes = generateAospNamePrefixes(wordDigits);
+            int fullPrefixCount = wordDigits.size();
+            for (int i = 0; i < aospPrefixes.size(); i++) {
+                String prefix = aospPrefixes.get(i);
+                if (prefix == null || !prefix.startsWith(query)) continue;
+                if (i < fullPrefixCount) {
+                    if (bestFullMatch == null) {
+                        bestFullMatch = new T9ScoreMatch(0, "full", prefix);
                     }
-                    if (mixed.toString().startsWith(query)) {
-                        mixedMatch = new T9ScoreMatch(2, "mixed", mixed.toString());
-                        break;
-                    }
+                } else if (bestMixedMatch == null) {
+                    bestMixedMatch = new T9ScoreMatch(2, "mixed", prefix);
                 }
             }
         }
 
-        if (fullMatch != null) return fullMatch;
-        if (compactFull != null && compactFull.startsWith(query)) {
-            return new T9ScoreMatch(0, "full", compactFull);
+        if (bestFullMatch != null) return bestFullMatch;
+        if (bestInitialsMatch != null) return bestInitialsMatch;
+        return bestMixedMatch;
+    }
+
+    /** Exact token-combination logic from AOSP SmartDialPrefix (2 first/last initials). */
+    private static List<String> generateAospNamePrefixes(List<String> indexTokens) {
+        List<String> result = new ArrayList<>();
+        if (indexTokens == null || indexTokens.isEmpty()) return result;
+
+        StringBuilder fullNameToken = new StringBuilder();
+        for (int i = indexTokens.size() - 1; i >= 0; i--) {
+            fullNameToken.insert(0, indexTokens.get(i));
+            result.add(fullNameToken.toString());
         }
-        if (initialsMatch != null) return initialsMatch;
-        if (compactInitials != null && compactInitials.startsWith(query)) {
-            return new T9ScoreMatch(1, "initials", compactInitials);
+
+        List<String> fullNames = new ArrayList<>();
+        fullNames.add(indexTokens.get(indexTokens.size() - 1));
+        final int recursiveNameStart = result.size();
+        int recursiveNameEnd = result.size();
+        for (int i = indexTokens.size() - 2; i >= 0; i--) {
+            if ((i >= indexTokens.size() - 2) || (i < 2)) {
+                String initial = indexTokens.get(i).substring(0, 1);
+                for (int j = 0; j < fullNames.size(); j++) {
+                    result.add(initial + fullNames.get(j));
+                }
+                for (int j = recursiveNameStart; j < recursiveNameEnd; j++) {
+                    result.add(initial + result.get(j));
+                }
+                recursiveNameEnd = result.size();
+                String currentFullName = fullNames.get(fullNames.size() - 1);
+                fullNames.add(indexTokens.get(i) + currentFullName);
+            }
         }
-        return mixedMatch;
+        return result;
     }
 
     private static String describeObjectFields(Object object, int maxChars) {
@@ -1029,17 +1070,18 @@ public final class GoogleDialerHook {
         }
     }
 
-    /** Uses AOSP ICU + bundled readings; mixed-prefix candidates have an independent budget. */
+    /**
+     * Builds Google Dialer's searchable name-index terms using AOSP's exact
+     * SmartDialPrefix token-combination rules for every ICU/polyphonic reading.
+     * The compact initials form is kept as a separate term because Chinese T9
+     * transliteration produces a single compact string for names without spaces.
+     */
     private static Set<String> makeT9Variants(String name, Context context) {
         Set<String> output = new LinkedHashSet<>();
         Set<String> pinyinVariants = ChineseT9Hook.makePinyinVariants(name, context);
-        List<List<String>> mixedSources = new ArrayList<>();
-        List<List<String>> syllableSources = new ArrayList<>();
 
-        // Pass one: emit full pinyin and initials for EVERY reading first. This is
-        // deliberately separate from syllable and mixed candidates so a long name
-        // cannot consume the budget before later polyphonic pronunciations are added.
         for (String variant : pinyinVariants) {
+            if (variant == null || variant.trim().isEmpty()) continue;
             String normalizedVariant = variant.toLowerCase(Locale.ROOT).trim();
             String[] words = normalizedVariant.split("[^a-z0-9]+");
             List<String> wordDigits = new ArrayList<>();
@@ -1060,50 +1102,12 @@ public final class GoogleDialerHook {
             if (wordDigits.size() > 1) addValidVariant(output, initials.toString());
 
             if (normalizedVariant.matches(".*\\s+.*")) {
-                if (wordDigits.size() > 1) mixedSources.add(wordDigits);
-                syllableSources.add(wordDigits);
+                for (String prefix : generateAospNamePrefixes(wordDigits)) {
+                    addValidVariant(output, prefix);
+                }
             }
-        }
-
-        // Pass two: preserve individual syllable tokens, but cap them independently.
-        int syllableAdded = 0;
-        for (List<String> words : syllableSources) {
-            for (String digits : words) {
-                if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS) break;
-                int before = output.size();
-                addValidVariant(output, digits);
-                if (output.size() > before) syllableAdded++;
-            }
-            if (syllableAdded >= MAX_SYLLABLE_T9_VARIANTS) break;
-        }
-
-        // Pass three: add a bounded set of mixed full/initial combinations last.
-        int mixedAdded = 0;
-        for (List<String> words : mixedSources) {
-            if (mixedAdded >= MAX_MIXED_T9_VARIANTS) break;
-            mixedAdded += addWordCombinations(
-                    words, output, MAX_MIXED_T9_VARIANTS - mixedAdded);
         }
         return output;
-    }
-
-    private static int addWordCombinations(
-            List<String> words, Set<String> output, int maxNewVariants) {
-        if (maxNewVariants <= 0) return 0;
-        int before = output.size();
-        int variableWords = Math.min(words.size(), 6);
-        int combinations = 1 << variableWords;
-        for (int mask = 0; mask < combinations; mask++) {
-            if (output.size() - before >= maxNewVariants) break;
-            StringBuilder candidate = new StringBuilder();
-            for (int i = 0; i < words.size(); i++) {
-                String word = words.get(i);
-                boolean useFull = i < variableWords && (mask & (1 << i)) != 0;
-                candidate.append(useFull ? word : word.charAt(0));
-            }
-            addValidVariant(output, candidate.toString());
-        }
-        return output.size() - before;
     }
 
     private static void addValidVariant(Set<String> output, String digits) {

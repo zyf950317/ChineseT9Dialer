@@ -1,39 +1,49 @@
-# ChineseT9Dialer v18 — Google matcher/scorer consistency fix
+# ChineseT9Dialer v20 — AOSP SmartDialPrefix rules for Google Dialer
 
-Target packages: `com.android.dialer`, `com.google.android.dialer`
+Target packages: `com.android.dialer`, `com.google.android.dialer`  
 Google Dialer baseline: `247.0.1016877637`
 
-## What changed in v18
+## What changed in v20
 
-This revision makes a Google-specific Java change in `GoogleDialerHook.java`.
+This revision changes only the Google-specific `GoogleDialerHook.java` matching/index logic. It ports the token-prefix generation rules used by AOSP `SmartDialPrefix.generateNamePrefixes()` into the Google branch.
 
-The v17 Google matcher (`tkx.f`) and the Google result scorer (`aeqm.i`) used two separate candidate-generation paths:
+AOSP's name-prefix rules are not simply "full pinyin, initials, and every arbitrary mixed combination":
 
-- matcher: `makeT9Variants(...)`
-- result scorer: `findT9ScoreMatch(...)`
+1. Split the indexed name into dialpad tokens.
+2. Add continuous full-token suffixes, starting with the last token and extending toward the beginning.
+3. Add initial-plus-suffix combinations, with initials limited to the first two and last two tokens.
+4. Store these prefixes so a query can match the beginning of any generated token.
 
-The latest LSPosed log demonstrates that these paths can disagree for the same query/name. For query `9264`, the matcher accepted `父皇`, but the later scorer rejected it (`NO-CUSTOM-HIT`); the matcher also accepted `王圳`, and the scorer assigned it score `0`. This mismatch can pollute candidate groups and makes matching behavior inconsistent across the search pipeline.
+The Google branch now uses this same prefix-generation helper in both places that previously had separate logic:
 
-v18 changes the matcher to call the same `findT9ScoreMatch(...)` function used by the result scorer. This makes the matcher decision and ranking decision share one canonical definition for full-pinyin, initials, and mixed matching. The matcher also records the actual name and match type, and stores the query/name mapping for later highlighting.
+- `makeT9Variants(...)`, which extends Google's name index (`aeqm.j`);
+- `findT9ScoreMatch(...)`, which is used by the matcher (`tkx.f`) and scorer (`aeqm.i`).
 
-The Google index extension still uses `makeT9Variants(...)` to add searchable index tokens. The AOSP hook and shared pinyin/polyphonic data logic are otherwise unchanged.
+The compact initials variant from the shared pinyin generator is retained as a separate searchable term. Polyphonic readings continue to be supplied by the shared pinyin/polyphonic generator; the AOSP prefix rules are applied to each spaced reading.
 
-## Evidence from the supplied log
+This specifically adds AOSP-style later-token matching (for example, the standalone `zhen` T9 token `9436` for `王圳`) and the AOSP initial-plus-suffix form (`99436`), rather than relying only on whole-name bit-mask combinations.
 
-For the Google Dialer `9264` test:
+## Reference behavior from AOSP
 
-- `tkx.f` was called for both `父皇` and `王圳`.
-- The old matcher reported both as custom matches.
-- `aeqm.i` later rejected `父皇` and accepted `王圳` with score `0`.
-- A `DefaultDirectoryResult` was produced containing `王圳`.
+The supplied AOSP logs show:
 
-This proves that, in that logged query, `王圳` reached Google's directory-result object. It does **not** prove that every query or every UI list is correct, nor does it prove the visible UI rendered the result as expected.
+- `王圳`: pinyin variants `[wangzhen, wz, wang zhen]`; generated prefixes for `wang zhen` include `[9436, 92649436, 99436]`; final combined prefixes include `[92649436, 99, 9436, 99436]`.
+- `沈总`: generated prefixes for `shen zong` include `[9664, 74369664, 79664]`.
+
+These values are reproduced by the new Google-side helper.
+
+## What the latest v19 log establishes
+
+- Google Dialer recalculated matcher queries through `7439`, then back to `743`, then forward to `7436`. The logs show query changes reaching the matcher; they do not by themselves prove that every visible result list restored correctly after backspace.
+- For `7436`, the Google result transform/consumer path returned `沈总`, `深圳大姨`, and `深圳大姨夫`.
+- For `99`, the matcher and scorer accepted `王圳` as an initials match. The captured log does not conclusively establish that the final visible UI list displayed it.
 
 ## Not claimed
 
-- This is not a confirmed fix for every Google Dialer search issue.
-- No claim is made that all initial, mixed, polyphonic, backspace, or highlight cases now work.
-- This source has not been built or installed in this environment. The environment does not have a verified Android SDK/Gradle build setup.
+- This is not a verified fix for all Google Dialer search, backspace, initials, polyphonic, or highlighting issues.
+- No contact-specific hardcoded rules were added.
+- The AOSP `ChineseT9Hook.java` and shared pinyin/polyphonic data are unchanged.
+- This source has not been built in this environment. No successful APK build is claimed.
 
 ## Build
 
