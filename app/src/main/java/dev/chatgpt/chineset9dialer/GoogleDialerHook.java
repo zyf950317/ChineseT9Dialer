@@ -9,6 +9,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -25,8 +26,8 @@ import de.robv.android.xposed.XposedBridge;
 /** Google Dialer hooks kept independent from the AOSP Dialer branch. */
 public final class GoogleDialerHook {
     private static final String TAG = "ChineseT9-Google";
-    private static final String INDEX_CLASS = "aeqm";
-    private static final String MATCHER_CLASS = "tkx";
+    private static final String INDEX_CLASS = "aqdu";
+    private static final String MATCHER_CLASS = "ubs";
     private static final AtomicLong INDEX_CALL_COUNT = new AtomicLong();
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
     // Names accepted by the custom T9 scorer, keyed to the query that produced them.
@@ -54,23 +55,18 @@ public final class GoogleDialerHook {
         installEnhancedNameHighlightHook(classLoader);
         installTextViewHighlightHook();
         installNameMatcherHook(classLoader);
-        installPipelineTraceHooks(classLoader);
-        installResultListAccessHooks(classLoader);
-        installResultTransformHook(classLoader);
-        installResultConsumerHook(classLoader);
-        installResultCallerTraceHooks(classLoader);
+        installV250DatabaseResultTraceHook(classLoader);
         installResultScoringTraceHooks(classLoader);
-        installGroupedResultAccessHooks(classLoader);
     }
 
     /**
-     * Google Dialer keeps enhanced-search name formatting in a separate utility.
-     * Discover the exact overload at runtime rather than assuming the AOSP signature.
+     * Google Dialer 250.0.1037633866: uch.c(String, String, Context) returns
+     * the enhanced-search name CharSequence. Hook this verified v250 formatter.
      */
     private static void installEnhancedNameHighlightHook(ClassLoader classLoader) {
         final String className =
-                "com.android.dialer.searchfragment.enhancedsearch.EnhancedQueryBoldingUtil";
-        final String methodName = "getNameWithQueryBoldedAndColored";
+                "uch";
+        final String methodName = "c";
         try {
             Class<?> utility = Class.forName(className, false, classLoader);
             int installed = 0;
@@ -225,12 +221,53 @@ public final class GoogleDialerHook {
         if (hanOnly.length() > 0) HIGHLIGHT_QUERIES.put(hanOnly.toString(), query);
     }
 
+    /**
+     * v250: mre.b(String) is DialerDatabaseHelper.getLooseMatches(String).
+     * This records the actual database candidates before contact matching/filtering.
+     */
+    private static void installV250DatabaseResultTraceHook(ClassLoader classLoader) {
+        try {
+            Class<?> databaseClass = Class.forName("mre", false, classLoader);
+            Method method = databaseClass.getDeclaredMethod("b", String.class);
+            method.setAccessible(true);
+            boolean installed = hookOnce(method, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.hasThrowable()) return;
+                        String query = param.args != null && param.args.length > 0 &&
+                                param.args[0] instanceof String ? (String) param.args[0] : "";
+                        Object result = param.getResult();
+                        int size = result instanceof Collection ? ((Collection<?>) result).size() : -1;
+                        StringBuilder sample = new StringBuilder();
+                        if (result instanceof Collection) {
+                            int shown = 0;
+                            for (Object row : (Collection<?>) result) {
+                                if (shown++ >= 5) break;
+                                if (sample.length() > 0) sample.append(" || ");
+                                sample.append(String.valueOf(row));
+                            }
+                        }
+                        logI("[V250-DB] getLooseMatches query=[" + query +
+                                "], resultType=" + typeName(result) +
+                                ", size=" + size + ", sample=" + sample);
+                    } catch (Throwable t) {
+                        logError("[V250-DB] result trace failed", t);
+                    }
+                }
+            });
+            logI("[V250-DB] " + (installed ? "hook installed: " : "hook already installed: ") +
+                    method.toGenericString());
+        } catch (Throwable t) {
+            logError("[V250-DB] unable to hook mre.b(String) getLooseMatches", t);
+        }
+    }
+
     private static void installNameIndexHook(ClassLoader classLoader) {
         try {
             Class<?> targetClass = Class.forName(INDEX_CLASS, false, classLoader);
             logI("[INDEX] target class found: " + targetClass.getName());
             Method targetMethod = targetClass.getDeclaredMethod(
-                    "j", Context.class, String.class);
+                    "l", Context.class, String.class);
             if (targetMethod.getReturnType() != String.class) {
                 throw new NoSuchMethodException("Unexpected return type: " +
                         targetMethod.toGenericString());
@@ -339,7 +376,7 @@ public final class GoogleDialerHook {
                     targetMethod.toGenericString());
         } catch (Throwable t) {
             logError("[INDEX] hook installation failed for " + INDEX_CLASS +
-                    ".j(Context, String): String", t);
+                    ".l(Context, String): String", t);
         }
     }
 
@@ -348,10 +385,10 @@ public final class GoogleDialerHook {
             Class<?> targetClass = Class.forName(MATCHER_CLASS, false, classLoader);
             logI("[MATCHER] target class found: " + targetClass.getName());
             Method targetMethod = targetClass.getDeclaredMethod(
-                    "f", String.class, String.class, Context.class);
+                    "e", String.class, String.class, Context.class);
             if (targetMethod.getReturnType() != boolean.class ||
                     !Modifier.isStatic(targetMethod.getModifiers())) {
-                throw new NoSuchMethodException("Expected public static boolean f(" +
+                throw new NoSuchMethodException("Expected public static boolean e(" +
                         "String, String, Context): " + targetMethod.toGenericString());
             }
             targetMethod.setAccessible(true);
@@ -451,7 +488,7 @@ public final class GoogleDialerHook {
                     targetMethod.toGenericString());
         } catch (Throwable t) {
             logError("[MATCHER] hook installation failed for " + MATCHER_CLASS +
-                    ".f(String, String, Context): boolean", t);
+                    ".e(String, String, Context): boolean", t);
         }
     }
 
@@ -744,23 +781,21 @@ public final class GoogleDialerHook {
 
 
     /**
-     * Trace the post-grouping score/filter helpers called from tlc.call().
-     * In the target APK, tlc.call() invokes aeqm.h(...) repeatedly after
-     * xkx.aE(...) has produced the grouped contact list. These hooks are
-     * diagnostic logging is conditional on the result-caller marker; custom scoring
-     * itself must run for every query, not just the temporary trace queries.
+     * Google Dialer 250.0.1037633866 scoring path. DEX call-site analysis shows
+     * Lubx.call() invokes aqdu.i(Context, String, String, ArrayList).
+     * The custom score override is applied to the exact verified signature.
      */
     private static void installResultScoringTraceHooks(ClassLoader classLoader) {
         try {
-            Class<?> scoringClass = Class.forName("aeqm", false, classLoader);
+            Class<?> scoringClass = Class.forName("aqdu", false, classLoader);
             int installed = 0;
             for (Method method : scoringClass.getDeclaredMethods()) {
                 String name = method.getName();
-                if (!("h".equals(name) || "i".equals(name))) continue;
-                // The score helper used by tlc.call() is exactly:
-                // static int aeqm.i(Context, String displayName, String query, ArrayList)
+                if (!"i".equals(name)) continue;
+                // v250 score helper:
+                // static int aqdu.i(Context, String displayName, String query, ArrayList)
                 // Do not alter unrelated overloads or other score helpers.
-                if ("i".equals(name)) {
+                {
                     Class<?>[] p = method.getParameterTypes();
                     if (method.getReturnType() != int.class || p.length != 4 ||
                             p[0] != Context.class || p[1] != String.class ||
@@ -816,9 +851,9 @@ public final class GoogleDialerHook {
                     }
                 })) installed++;
             }
-            logI("[RESULT-SCORE] aeqm.h/i hooks installed=" + installed);
+            logI("[RESULT-SCORE] aqdu.h/i hooks installed=" + installed);
         } catch (Throwable t) {
-            logError("[RESULT-SCORE] unable to hook aeqm.h/i", t);
+            logError("[RESULT-SCORE] unable to hook aqdu.h/i", t);
         }
     }
 
