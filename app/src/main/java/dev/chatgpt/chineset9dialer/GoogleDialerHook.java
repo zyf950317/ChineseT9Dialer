@@ -33,11 +33,11 @@ public final class GoogleDialerHook {
     private static final AtomicLong MATCH_CALL_COUNT = new AtomicLong();
     // Names accepted by the custom T9 scorer, keyed to the query that produced them.
     private static final Map<String, String> HIGHLIGHT_QUERIES = new ConcurrentHashMap<>();
-    // Set only while the exact target contact is passing through the matcher caller chain.
-    private static final ThreadLocal<String> PIPELINE_TRACE = new ThreadLocal<>();
-    private static final ThreadLocal<String> RESULT_TRANSFORM_TRACE = new ThreadLocal<>();
-    private static final ThreadLocal<String> RESULT_CONSUMER_TRACE = new ThreadLocal<>();
-    private static final ThreadLocal<String> RESULT_CALLER_TRACE = new ThreadLocal<>();
+    // Per-method diagnostic IDs deliberately do not imply cross-thread request correlation.
+    private static final AtomicLong PIPE_CALL_COUNT = new AtomicLong();
+    private static final AtomicLong TRANSFORM_CALL_COUNT = new AtomicLong();
+    private static final AtomicLong CONSUMER_CALL_COUNT = new AtomicLong();
+    private static final AtomicLong CALLER_CALL_COUNT = new AtomicLong();
     private static final Set<Method> HOOKED_METHODS = new LinkedHashSet<>();
     // Keep exact result-list identities so we can see whether the UI-side code reads them.
     private static final Set<Object> TRACED_RESULTS = Collections.synchronizedSet(
@@ -385,7 +385,6 @@ public final class GoogleDialerHook {
                                         traceName + "], thread=" +
                                         Thread.currentThread().getName());
                                 if (isTraceContact(traceName)) {
-                                    PIPELINE_TRACE.set(traceQuery + " | " + traceName);
                                 }
                             }
                         }
@@ -464,16 +463,12 @@ public final class GoogleDialerHook {
      * results as the call unwinds, and only after the target contact has reached tkx.f().
      */
     private static void installPipelineTraceHooks(ClassLoader classLoader) {
+        // These methods run on different executors and are not a single synchronous
+        // call chain. Log each invocation independently; never inherit a contact marker.
         String[][] targets = {
-                {"ldn", "apply"},
-                {"ahwv", "apply"},
-                {"ajge", "d"},
-                {"ajgf", "run"},
-                {"abwm", "run"},
-                {"aizr", "run"},
-                {"abbg", "run"},
-                {"gtt", "run"},
-                {"abxq", "run"}
+                {"ldn", "apply"}, {"ahwv", "apply"}, {"ajge", "d"},
+                {"ajgf", "run"}, {"abwm", "run"}, {"aizr", "run"},
+                {"abbg", "run"}, {"gtt", "run"}, {"abxq", "run"}
         };
         for (String[] target : targets) {
             try {
@@ -482,57 +477,68 @@ public final class GoogleDialerHook {
                 for (Method method : clazz.getDeclaredMethods()) {
                     if (!method.getName().equals(target[1])) continue;
                     method.setAccessible(true);
-                    boolean added = hookOnce(method, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            String trace = PIPELINE_TRACE.get();
-                            if (trace == null) return;
-                            Object result = null;
-                            try {
-                                result = param.getResult();
-                            } catch (Throwable ignored) { }
-                            String resultText;
-                            try {
-                                resultText = result == null ? "null" : String.valueOf(result);
-                            } catch (Throwable t) {
-                                resultText = "<toString threw " + t.getClass().getSimpleName() + ">";
-                            }
-                            if (resultText.length() > 3600) {
-                                resultText = resultText.substring(0, 3600) + "...<truncated>";
-                            }
-                            String resultSize = "";
-                            try {
-                                if (result instanceof java.util.Collection) {
-                                    resultSize = ", resultSize=" + ((java.util.Collection<?>) result).size();
-                                } else if (result != null && result.getClass().isArray()) {
-                                    resultSize = ", resultSize=" + java.lang.reflect.Array.getLength(result);
-                                }
-                            } catch (Throwable ignored) { }
-                            logI("[PIPE] target=[" + trace + "], frame=" +
-                                    target[0] + "." + target[1] +
-                                    ", resultType=" + typeName(result) + resultSize +
-                                    ", result=[" + resultText + "]");
-                            if ("aipz".equals(typeName(result)) &&
-                                    (resultText.contains("王圳") || resultText.contains("深圳"))) {
-                                TRACED_RESULTS.add(result);
-                                logI("[RESULT-LIST] captured identity=" +
-                                        System.identityHashCode(result) +
-                                        ", source=" + target[0] + "." + target[1]);
-                            }
-                            if ("abxq".equals(target[0]) && "run".equals(target[1])) {
-                                PIPELINE_TRACE.remove();
-                            }
+                    if (hookOnce(method, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(MethodHookParam param) {
+                            Object[] args = param.args;
+                            if (!containsRelevantContact(args)) return;
+                            long id = PIPE_CALL_COUNT.incrementAndGet();
+                            param.setObjectExtra("ct9_pipe_id", Long.valueOf(id));
+                            logI("[PIPE-CALL] id=" + id + ", thread=" + threadLabel() +
+                                    ", method=" + method.toGenericString() +
+                                    ", this=" + objectIdentity(param.thisObject) +
+                                    ", args=[" + describeArgs(args, 2200) + "]");
                         }
-                    });
-                    if (added) installed++;
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            Object marker = param.getObjectExtra("ct9_pipe_id");
+                            if (!(marker instanceof Long)) return;
+                            Object result = null;
+                            try { result = param.getResult(); } catch (Throwable ignored) { }
+                            String resultText = safeDescribe(result, 2600);
+                            if (result != null && "aipz".equals(typeName(result)) &&
+                                    isTraceContact(resultText)) {
+                                trackResultList(result);
+                            }
+                            logI("[PIPE-RETURN] id=" + marker + ", thread=" + threadLabel() +
+                                    ", method=" + method.toGenericString() +
+                                    ", result=" + objectIdentity(result) +
+                                    ", result=[" + resultText + "]" +
+                                    (param.hasThrowable() ? ", throwable=" + safeDescribe(param.getThrowable(), 500) : ""));
+                        }
+                    })) installed++;
                 }
-                logI("[PIPE] " + target[0] + "." + target[1] +
-                        " hooks installed=" + installed);
+                logI("[PIPE] " + target[0] + "." + target[1] + " hooks installed=" + installed);
             } catch (Throwable t) {
-                logError("[PIPE] caller hook unavailable: " +
-                        target[0] + "." + target[1], t);
+                logError("[PIPE] caller hook unavailable: " + target[0] + "." + target[1], t);
             }
         }
+    }
+
+    private static String threadLabel() {
+        Thread thread = Thread.currentThread();
+        return thread.getName() + "#" + thread.getId();
+    }
+
+    private static String objectIdentity(Object value) {
+        return typeName(value) + "#" + (value == null ? 0 : System.identityHashCode(value));
+    }
+
+    private static boolean containsRelevantContact(Object[] values) {
+        if (values == null) return false;
+        for (Object value : values) {
+            if (value == null) continue;
+            String text = safeDescribe(value, 1800);
+            if (isTraceContact(text) || "aipz".equals(typeName(value))) return true;
+        }
+        return false;
+    }
+
+    private static void trackResultList(Object result) {
+        if (result == null) return;
+        synchronized (TRACED_RESULTS) {
+            if (TRACED_RESULTS.size() >= 128) TRACED_RESULTS.clear();
+            TRACED_RESULTS.add(result);
+        }
+        logI("[RESULT-LIST] tracked=" + objectIdentity(result));
     }
 
 
@@ -583,18 +589,6 @@ public final class GoogleDialerHook {
                                     (param.args != null && param.args.length > 0 ? param.args[0] : "?") +
                                     ", listIdentity=" + System.identityHashCode(param.thisObject) +
                                     ", item=[" + itemText + "], caller=[" + stack + "]");
-                            // get() is called from inside tgd.apply while it enumerates aipz.
-                            // Preserve a marker on this same thread until tgd.apply returns.
-                            if (isTraceContact(itemText)) {
-                                String marker = itemText.substring(0, Math.min(itemText.length(), 48)) + "; listIdentity=" +
-                                        System.identityHashCode(param.thisObject) +
-                                        "; index=" +
-                                        (param.args != null && param.args.length > 0 ? param.args[0] : "?");
-                                RESULT_TRANSFORM_TRACE.set(marker);
-                                if (TRACED_RESULTS.contains(param.thisObject)) {
-                                    RESULT_CONSUMER_TRACE.set(marker);
-                                }
-                            }
                         } else {
                             logI("[RESULT-READ] size=" + param.getResult() +
                                     ", listIdentity=" + System.identityHashCode(param.thisObject) +
@@ -620,42 +614,34 @@ public final class GoogleDialerHook {
             Class<?> transformClass = Class.forName("tgd", false, classLoader);
             int installed = 0;
             for (Method method : transformClass.getDeclaredMethods()) {
-                if (!"apply".equals(method.getName()) ||
-                        method.getParameterTypes().length != 1) continue;
+                if (!"apply".equals(method.getName()) || method.getParameterTypes().length != 1) continue;
                 method.setAccessible(true);
                 if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_TRANSFORM_TRACE.get();
-                        if (trace == null) return;
-                        Object input = param.args != null && param.args.length > 0
-                                ? param.args[0] : null;
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        Object input = param.args != null && param.args.length > 0 ? param.args[0] : null;
+                        String inputText = safeDescribe(input, 2200);
+                        long id = TRANSFORM_CALL_COUNT.incrementAndGet();
+                        param.setObjectExtra("ct9_transform_id", Long.valueOf(id));
+                        logI("[RESULT-TRANSFORM-BEFORE] id=" + id + ", thread=" + threadLabel() +
+                                ", method=" + method.toGenericString() +
+                                ", input=" + objectIdentity(input) + ", input=[" + inputText + "]");
+                    }
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        Object marker = param.getObjectExtra("ct9_transform_id");
+                        if (!(marker instanceof Long)) return;
+                        Object input = param.args != null && param.args.length > 0 ? param.args[0] : null;
                         Object output = null;
                         try { output = param.getResult(); } catch (Throwable ignored) { }
-                        String inputText = safeDescribe(input, 1800);
-                        String outputText = safeDescribe(output, 2400);
-
-                        // Important: tgd.apply may create a NEW aipz list. The previous
-                        // diagnostic only tracked the list returned by ldn.apply, so
-                        // reads from this transformed output could go unnoticed.
-                        boolean trackedOutput = false;
-                        int outputIdentity = 0;
-                        if (output != null && "aipz".equals(typeName(output)) &&
-                                isTraceContact(outputText)) {
-                            TRACED_RESULTS.add(output);
-                            trackedOutput = true;
-                            outputIdentity = System.identityHashCode(output);
+                        String outputText = safeDescribe(output, 3000);
+                        if (output != null && "aipz".equals(typeName(output)) && isTraceContact(outputText)) {
+                            trackResultList(output);
                         }
-
-                        logI("[RESULT-TRANSFORM] target=[" + trace +
-                                "], method=" + method.toGenericString() +
-                                ", inputType=" + typeName(input) +
-                                ", input=[" + inputText + "]" +
-                                ", outputType=" + typeName(output) +
-                                ", outputIdentity=" + outputIdentity +
-                                ", trackedOutput=" + trackedOutput +
-                                ", output=[" + outputText + "]");
-                        RESULT_TRANSFORM_TRACE.remove();
+                        logI("[RESULT-TRANSFORM-AFTER] id=" + marker + ", thread=" + threadLabel() +
+                                ", method=" + method.toGenericString() +
+                                ", input=" + objectIdentity(input) +
+                                ", output=" + objectIdentity(output) +
+                                ", output=[" + outputText + "]" +
+                                (param.hasThrowable() ? ", throwable=" + safeDescribe(param.getThrowable(), 500) : ""));
                     }
                 })) installed++;
             }
@@ -664,6 +650,7 @@ public final class GoogleDialerHook {
             logError("[RESULT-TRANSFORM] unable to hook tgd.apply", t);
         }
     }
+
 
     /**
      * xkx.aE(List, List, lvw) is the concrete consumer seen in the stack while
@@ -675,51 +662,31 @@ public final class GoogleDialerHook {
             Class<?> consumerClass = Class.forName("xkx", false, classLoader);
             int installed = 0;
             for (Method method : consumerClass.getDeclaredMethods()) {
-                if (!"aE".equals(method.getName()) ||
-                        method.getParameterTypes().length != 3) continue;
+                if (!"aE".equals(method.getName()) || method.getParameterTypes().length != 3) continue;
                 method.setAccessible(true);
                 if (hookOnce(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_CONSUMER_TRACE.get();
-                        if (trace == null) return;
-                        StringBuilder caller = new StringBuilder();
-                        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
-                        int count = 0;
-                        for (StackTraceElement frame : frames) {
-                            String cls = frame.getClassName();
-                            if (cls.contains("xposed") || cls.contains("Xposed")) continue;
-                            if (count++ >= 12) break;
-                            if (caller.length() > 0) caller.append(" <- ");
-                            caller.append(cls).append(".").append(frame.getMethodName());
-                        }
-                        logI("[RESULT-CONSUMER] BEFORE target=[" + trace +
-                                "], method=" + method.toGenericString() +
-                                ", args=[" + describeArgs(param.args, 3200) + "]" +
-                                ", caller=[" + caller + "]");
+                    @Override protected void beforeHookedMethod(MethodHookParam param) {
+                        long id = CONSUMER_CALL_COUNT.incrementAndGet();
+                        param.setObjectExtra("ct9_consumer_id", Long.valueOf(id));
+                        logI("[RESULT-CONSUMER-BEFORE] id=" + id + ", thread=" + threadLabel() +
+                                ", method=" + method.toGenericString() +
+                                ", this=" + objectIdentity(param.thisObject) +
+                                ", args=[" + describeArgs(param.args, 3600) + "]");
                     }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_CONSUMER_TRACE.get();
-                        if (trace == null) return;
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        Object marker = param.getObjectExtra("ct9_consumer_id");
+                        if (!(marker instanceof Long)) return;
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
-                        String resultText = safeDescribe(result, 4200);
-                        boolean tracked = result != null && "aipz".equals(typeName(result)) &&
-                                isTraceContact(resultText);
-                        if (tracked) TRACED_RESULTS.add(result);
-                        logI("[RESULT-CONSUMER] AFTER target=[" + trace +
-                                "], method=" + method.toGenericString() +
-                                ", resultType=" + typeName(result) +
-                                ", resultIdentity=" + (result == null ? 0 : System.identityHashCode(result)) +
-                                ", trackedGroupedResult=" + tracked +
-                                ", result=[" + resultText + "]");
-                        RESULT_CALLER_TRACE.set(trace + "; xkxResult=" +
-                                typeName(result) + "#" +
-                                (result == null ? 0 : System.identityHashCode(result)) +
-                                "; containsTarget=" + resultText.contains("王圳"));
-                        RESULT_CONSUMER_TRACE.remove();
+                        String resultText = safeDescribe(result, 3600);
+                        if (result != null && "aipz".equals(typeName(result)) && isTraceContact(resultText)) {
+                            trackResultList(result);
+                        }
+                        logI("[RESULT-CONSUMER-AFTER] id=" + marker + ", thread=" + threadLabel() +
+                                ", method=" + method.toGenericString() +
+                                ", result=" + objectIdentity(result) +
+                                ", result=[" + resultText + "]" +
+                                (param.hasThrowable() ? ", throwable=" + safeDescribe(param.getThrowable(), 500) : ""));
                     }
                 })) installed++;
             }
@@ -729,6 +696,7 @@ public final class GoogleDialerHook {
         }
     }
 
+
     /**
      * xkx.aE is declared with interface return type ailt, but runtime logs show
      * its concrete result is aipz. Hook the concrete implementation. Skip
@@ -736,54 +704,42 @@ public final class GoogleDialerHook {
      * to abort installation before any usable method was hooked.
      */
     private static void installResultCallerTraceHooks(ClassLoader classLoader) {
-        String[][] targets = {
-                {"tlc", "call"},
-                {"ajgn", "call"},
-                {"ajhb", "a"},
-                {"ajig", "run"},
-                {"abwm", "run"}
-        };
+        String[][] targets = {{"tlc", "call"}, {"ajgn", "call"}, {"ajhb", "a"},
+                {"ajig", "run"}, {"abwm", "run"}};
         for (String[] target : targets) {
             try {
                 Class<?> clazz = Class.forName(target[0], false, classLoader);
                 int installed = 0;
                 for (Method method : clazz.getDeclaredMethods()) {
-                    if (!target[1].equals(method.getName()) ||
-                            Modifier.isAbstract(method.getModifiers())) continue;
+                    if (!target[1].equals(method.getName()) || Modifier.isAbstract(method.getModifiers())) continue;
                     method.setAccessible(true);
                     if (hookOnce(method, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            String trace = RESULT_CALLER_TRACE.get();
-                            if (trace == null) return;
-                            logI("[RESULT-CALLER] BEFORE target=[" + trace +
-                                    "], frame=" + target[0] + "." + target[1] +
+                        @Override protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!containsRelevantContact(param.args)) return;
+                            long id = CALLER_CALL_COUNT.incrementAndGet();
+                            param.setObjectExtra("ct9_caller_id", Long.valueOf(id));
+                            logI("[RESULT-CALLER-BEFORE] id=" + id + ", thread=" + threadLabel() +
                                     ", method=" + method.toGenericString() +
-                                    ", args=[" + describeArgs(param.args, 1800) + "]");
+                                    ", this=" + objectIdentity(param.thisObject) +
+                                    ", args=[" + describeArgs(param.args, 2400) + "]");
                         }
-
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            String trace = RESULT_CALLER_TRACE.get();
-                            if (trace == null) return;
+                        @Override protected void afterHookedMethod(MethodHookParam param) {
+                            Object marker = param.getObjectExtra("ct9_caller_id");
+                            if (!(marker instanceof Long)) return;
                             Object result = null;
                             try { result = param.getResult(); } catch (Throwable ignored) { }
-                            logI("[RESULT-CALLER] AFTER target=[" + trace +
-                                    "], frame=" + target[0] + "." + target[1] +
-                                    ", resultType=" + typeName(result) +
-                                    ", result=[" + safeDescribe(result, 2400) + "]" +
-                                ", fields=[" + describeObjectFields(result, 1800) + "]");
-                            if ("abwm".equals(target[0]) && "run".equals(target[1])) {
-                                RESULT_CALLER_TRACE.remove();
-                            }
+                            logI("[RESULT-CALLER-AFTER] id=" + marker + ", thread=" + threadLabel() +
+                                    ", method=" + method.toGenericString() +
+                                    ", result=" + objectIdentity(result) +
+                                    ", result=[" + safeDescribe(result, 2600) + "]" +
+                                    ", fields=[" + describeObjectFields(result, 1600) + "]" +
+                                    (param.hasThrowable() ? ", throwable=" + safeDescribe(param.getThrowable(), 500) : ""));
                         }
                     })) installed++;
                 }
-                logI("[RESULT-CALLER] " + target[0] + "." + target[1] +
-                        " hooks installed=" + installed);
+                logI("[RESULT-CALLER] " + target[0] + "." + target[1] + " hooks installed=" + installed);
             } catch (Throwable t) {
-                logError("[RESULT-CALLER] unable to hook " +
-                        target[0] + "." + target[1], t);
+                logError("[RESULT-CALLER] unable to hook " + target[0] + "." + target[1], t);
             }
         }
     }
@@ -815,20 +771,7 @@ public final class GoogleDialerHook {
                 method.setAccessible(true);
                 if (hookOnce(method, new XC_MethodHook() {
                     @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        String trace = RESULT_CALLER_TRACE.get();
-                        if (trace != null) {
-                            logI("[RESULT-SCORE] BEFORE target=[" + trace +
-                                    "], method=" + method.toGenericString() +
-                                    ", args=[" + describeArgs(param.args, 1800) + "]");
-                        }
-                    }
-
-                    @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        // Do not gate scoring on RESULT_CALLER_TRACE: that ThreadLocal is
-                        // diagnostic-only and is populated for only a few trace queries.
-                        String trace = RESULT_CALLER_TRACE.get();
                         Object result = null;
                         try { result = param.getResult(); } catch (Throwable ignored) { }
 
@@ -871,12 +814,6 @@ public final class GoogleDialerHook {
                                     logError("[RESULT-SCORE] custom score override failed; native score preserved", t);
                                 }
                             }
-                        }
-                        if (trace != null) {
-                            logI("[RESULT-SCORE] AFTER target=[" + trace +
-                                    "], method=" + method.toGenericString() +
-                                    ", resultType=" + typeName(result) +
-                                    ", result=[" + safeDescribe(result, 1000) + "]");
                         }
                     }
                 })) installed++;
